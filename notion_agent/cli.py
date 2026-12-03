@@ -143,6 +143,11 @@ def run(args):
     if args.action == "doctor":
         failed = False
         print(f"机器：{config.machine_id}\n状态目录：{config.state_dir}")
+        if config.projects_root or config.auto_create_project_dirs or config.claim_unassigned_projects or config.sync_ide_projects:
+            print(f"项目目录托管：根目录={config.projects_root or '未设置'}，"
+                  f"自动建目录={'开启' if config.auto_create_project_dirs else '关闭'}，"
+                  f"自动认领未指派项目={'开启' if config.claim_unassigned_projects else '关闭'}，"
+                  f"同步 IDE Project={'开启' if config.sync_ide_projects else '关闭'}")
         if not config.projects_data_source_id:
             print("本地项目：" + (", ".join(config.projects) or "尚无"))
         for name, settings in config.agents.items():
@@ -162,6 +167,11 @@ def run(args):
                 config.projects = notion.projects(config.projects_data_source_id, config.machine_id,
                                                  by_id=notion.project_property_type == "relation")
                 print("Notion 项目配置：" + (", ".join(p.get("name", k) for k, p in config.projects.items()) or "本机尚无项目"))
+            if config.kinds_data_source_id:
+                kind_entries, _ = notion.sync_kinds(config.kinds_data_source_id, write_missing=False)
+                print("Notion 类型配置：" + (", ".join(kind_entries) or "尚无（启动服务后自动同步）"))
+            else:
+                print("任务看板类型选项：" + (", ".join(notion.task_kind_options()) or "尚无"))
             print("Notion 凭证与看板 schema：通过")
         except (ValueError, OSError, RuntimeError) as error:
             print(f"Notion：{error}")
@@ -188,8 +198,13 @@ def run(args):
         async def work():
             loop = asyncio.get_running_loop()
             task = asyncio.current_task()
-            for sig in (signal.SIGTERM, signal.SIGINT):
-                loop.add_signal_handler(sig, task.cancel)
+            if sys.platform == "win32":
+                # ProactorEventLoop has no add_signal_handler; signal.signal runs in the main thread.
+                for sig in (signal.SIGTERM, signal.SIGINT):
+                    signal.signal(sig, lambda *_: loop.call_soon_threadsafe(task.cancel))
+            else:
+                for sig in (signal.SIGTERM, signal.SIGINT):
+                    loop.add_signal_handler(sig, task.cancel)
             try:
                 if args.action == "run":
                     await worker.serve()

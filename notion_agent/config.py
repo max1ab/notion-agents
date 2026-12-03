@@ -14,12 +14,14 @@ from sys import platform
 
 
 AGENT_NAMES = ("Codex", "Claude Code", "agy")
+TRIGGER_SOURCES = ("body", "comments", "both")
 PROXY_VARIABLES = {"HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "NO_PROXY"}
 PROXY_VARIABLES |= {key.lower() for key in PROXY_VARIABLES}
+AGY_PLATFORMS = ("darwin", "win32")
 
 
 def agent_supported(name):
-    return name != "agy" or platform == "darwin"
+    return name != "agy" or platform in AGY_PLATFORMS
 
 
 def validate_agy(agent):
@@ -84,6 +86,13 @@ class Config:
     execution_data_source_id: str | None = None
     max_parallel_projects: int = 2
     parent_property: str | None = None
+    trigger_source: str = "both"
+    projects_root: Path | None = None
+    auto_create_project_dirs: bool = False
+    claim_unassigned_projects: bool = False
+    kinds_data_source_id: str | None = None
+    kind_prompts_dir: Path | None = None
+    sync_ide_projects: bool = False
 
     def token(self):
         value = os.environ.get(self.token_env, "")
@@ -138,6 +147,29 @@ def load(path: Path) -> Config:
     parallel = data.get("max_parallel_projects", 2)
     if type(parallel) is not int or parallel < 1:
         raise ValueError("max_parallel_projects 必须为正整数")
+    trigger_source = data.get("trigger_source", "both")
+    if trigger_source not in TRIGGER_SOURCES:
+        raise ValueError("trigger_source 必须为 body、comments 或 both")
+    raw_projects_root = data.get("projects_root")
+    if raw_projects_root is not None and (
+            not isinstance(raw_projects_root, str)
+            or (raw_projects_root.strip() and not Path(raw_projects_root).expanduser().is_absolute())):
+        raise ValueError("projects_root 必须是本机绝对路径")
+    projects_root = (local(raw_projects_root.strip())
+                     if isinstance(raw_projects_root, str) and raw_projects_root.strip() else None)
+    auto_create_dirs = data.get("auto_create_project_dirs", False)
+    if not isinstance(auto_create_dirs, bool):
+        raise ValueError("auto_create_project_dirs 必须为布尔值")
+    claim_unassigned = data.get("claim_unassigned_projects", False)
+    if not isinstance(claim_unassigned, bool):
+        raise ValueError("claim_unassigned_projects 必须为布尔值")
+    raw_kinds_dir = data.get("kind_prompts_dir", "prompts/kinds")
+    if raw_kinds_dir is not None and not isinstance(raw_kinds_dir, str):
+        raise ValueError("kind_prompts_dir 必须为字符串路径")
+    kind_prompts_dir = local(raw_kinds_dir.strip()) if isinstance(raw_kinds_dir, str) and raw_kinds_dir.strip() else None
+    sync_ide = data.get("sync_ide_projects", False)
+    if not isinstance(sync_ide, bool):
+        raise ValueError("sync_ide_projects 必须为布尔值")
     return Config(path, machine, data["data_source_id"], local(data.get("state_dir", ".state")),
                   poll, timeout, data.get("token_env", "NOTION_TOKEN"),
                   local(data["token_file"]) if data.get("token_file") else None,
@@ -146,7 +178,11 @@ def load(path: Path) -> Config:
                   projects_data_source_id=data.get("projects_data_source_id") or None,
                   agent_guide_page_id=data.get("agent_guide_page_id") or None,
                   execution_data_source_id=data.get("execution_data_source_id") or None,
-                  max_parallel_projects=parallel, parent_property=data.get("parent_property") or None)
+                  max_parallel_projects=parallel, parent_property=data.get("parent_property") or None,
+                  trigger_source=trigger_source, projects_root=projects_root,
+                  auto_create_project_dirs=auto_create_dirs, claim_unassigned_projects=claim_unassigned,
+                  kinds_data_source_id=data.get("kinds_data_source_id") or None,
+                  kind_prompts_dir=kind_prompts_dir, sync_ide_projects=sync_ide)
 
 
 def save(data: dict, path: Path):
@@ -176,6 +212,7 @@ def initial():
             "state_dir": ".state", "poll_seconds": 30, "timeout_seconds": 3600,
             "max_parallel_projects": 2,
             "token_env": "NOTION_TOKEN", "env_file": ".env", "comments": True,
+            "trigger_source": "both",
             "agents": {"Codex": {"command": shutil.which("codex") or "/usr/local/bin/codex",
                                    "args": ["--sandbox", "workspace-write"]},
                        "Claude Code": {"command": shutil.which("claude") or "/usr/local/bin/claude",

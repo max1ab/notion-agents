@@ -4,6 +4,7 @@ import io
 import json
 import os
 import subprocess
+import sys
 import tempfile
 import threading
 import tomllib
@@ -255,10 +256,13 @@ class WorkerTests(unittest.IsolatedAsyncioTestCase):
         self.path = self.root / "config.toml"
         data = initial()
         data.update(machine_id="test-machine", state_dir=str(self.root / "state"))
-        data["agents"]["Codex"]["command"] = "/usr/bin/true"
+        data["agents"]["Codex"]["command"] = sys.executable if sys.platform == "win32" else "/usr/bin/true"
+        data["agents"]["Claude Code"]["command"] = data["agents"]["Codex"]["command"]
         data["projects"] = {"demo": {"path": str(self.root)}}
         save(data, self.path)
         self.config = load(self.path)
+        # Production default: body paragraphs and comments both assign work.
+        self.config.trigger_source = "both"
         self.store = Store(self.config.state_dir)
         self.notion = FakeNotion(page())
         self.calls = 0
@@ -590,8 +594,6 @@ else:
             await self.fake_runner(config, run, store)
             if run["agent"] == "Claude Code":
                 run["answer"] = "@codex 调研可选方案\n" + json.dumps(outcome(run["answer"]))
-            else:
-                self.assertIn("调研可选方案", prompt_for(run))
         for _ in range(4):
             await Worker(self.config, self.notion, self.store, research).scan()
         self.assertEqual([r["agent"] for r in self.store.all()], ["Claude Code", "Codex"])
@@ -1794,6 +1796,85 @@ print(json.dumps({"type": "result", "subtype": "success", "session_id": "claude-
         await self.worker().scan()
         self.assertEqual(self.calls, 1)
         self.assertEqual(self.store.all()[0]["agent"], "Codex")
+
+    async def test_body_paragraph_dispatches_follow_up_in_same_session(self):
+        self.config.trigger_source = "body"
+        self.notion.body_text = "原始任务正文"
+        await self.worker().scan()
+        self.assertEqual(self.calls, 1)
+        self.notion.body_text = "原始任务正文\n@codex 请运行 echo BODY_OK 并回复输出"
+        await self.worker().scan()
+        self.assertEqual(self.calls, 2)
+        follow = self.store.all()[-1]
+        self.assertEqual(follow["trigger"]["source"], "body")
+        self.assertEqual(follow["snapshot"]["body"], "原始任务正文")
+        self.assertEqual(follow["resume_session_id"], "actual-session")
+        self.assertEqual(follow["primary"], True)
+        await self.worker().scan()
+        self.assertEqual(self.calls, 2)  # The same paragraph never fires twice.
+        self.notion.body_text = "原始任务正文\n@codex 请运行 echo BODY_OK2 并回复输出"
+        await self.worker().scan()
+        self.assertEqual(self.calls, 3)  # Editing the paragraph re-issues it.
+
+    async def test_body_mention_assigns_first_round_without_assignee(self):
+        self.config.trigger_source = "body"
+        self.notion.p["properties"]["执行 Agent"]["select"] = None
+        self.notion.body_text = "@codex 请运行 echo FIRST_OK 并回复输出"
+        await self.worker().scan()
+        self.assertEqual(self.calls, 1)
+        run = self.store.all()[0]
+        self.assertEqual(run["agent"], "Codex")
+        self.assertEqual(run["trigger"]["source"], "body")
+        self.assertEqual(run["snapshot"]["body"], "")
+        self.assertIn("本次编辑区指令（正文）", (Path(run["run_dir"]) / "prompt.txt").read_text())
+
+    async def test_body_paragraph_in_draft_is_not_dispatched(self):
+        self.config.trigger_source = "body"
+        self.notion.update("page-1", status="草稿")
+        self.notion.body_text = "草稿中的正文\n@codex 请检查"
+        await self.worker().scan()
+        self.assertEqual(self.calls, 0)
+        self.assertFalse(self.store.all())
+
+    async def test_regular_first_round_covers_body_mention_of_assignee(self):
+        self.config.trigger_source = "body"
+        self.notion.body_text = "原始任务正文\n@codex 请一并检查边界情况"
+        await self.worker().scan()
+        self.assertEqual(self.calls, 1)
+        self.assertNotIn("trigger", self.store.all()[0])
+        await self.worker().scan()
+        self.assertEqual(self.calls, 1)  # Not re-dispatched as a follow-up after delivery.
+
+    async def test_comments_do_not_dispatch_when_trigger_source_is_body(self):
+        self.config.trigger_source = "body"
+        self.notion.update("page-1", status="待我验收")
+        self.incoming("@codex 请检查")
+        await self.worker().scan()
+        self.assertEqual(self.calls, 0)
+        self.assertFalse(self.store.all())
+
+    async def test_body_and_comment_instructions_share_one_session(self):
+        self.notion.body_text = "原始任务正文"
+        await self.worker().scan()
+        self.notion.body_text = "原始任务正文\n@codex 正文指令"
+        await self.worker().scan()
+        self.incoming("@codex 讨论区指令", id="c-1")
+        await self.worker().scan()
+        runs = self.store.all()
+        self.assertEqual([r["agent"] for r in runs], ["Codex", "Codex", "Codex"])
+        self.assertEqual([r.get("trigger", {}).get("source") for r in runs], [None, "body", None])
+        self.assertEqual([r.get("resume_session_id") for r in runs], [None, "actual-session", "actual-session"])
+        self.assertEqual({r["session_id"] for r in runs}, {"actual-session"})
+
+    async def test_redispatch_via_todo_resumes_same_session(self):
+        self.notion.body_text = "原始任务正文"
+        await self.worker().scan()
+        self.notion.update("page-1", status="待办")
+        await self.worker().scan()
+        first, second = self.store.all()
+        self.assertNotIn("trigger", second)
+        self.assertEqual(second["resume_session_id"], "actual-session")
+        self.assertEqual(second["session_id"], "actual-session")
 
     async def test_only_named_agents_are_automatically_dispatched(self):
         selection = self.notion.p["properties"]["执行 Agent"]

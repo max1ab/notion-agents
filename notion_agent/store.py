@@ -1,20 +1,34 @@
 from __future__ import annotations
 
-import fcntl
 import hashlib
+import getpass
 import json
 import math
 import os
 import sqlite3
+import sys
+import tempfile
 from datetime import datetime, timezone
 from contextlib import contextmanager
 from pathlib import Path
+
+if sys.platform == "win32":
+    import msvcrt
+else:
+    import fcntl
+
+
+def lock_root():
+    if sys.platform == "win32":
+        # Windows has neither /tmp nor getuid; scope the lock per user instead.
+        return Path(tempfile.gettempdir()) / ("notion-agent-" + getpass.getuser())
+    return Path("/tmp") / f"notion-agent-{os.getuid()}"
 
 
 @contextmanager
 def machine_lock(config):
     identity = hashlib.sha256((config.data_source_id + ":" + config.machine_id).encode()).hexdigest()
-    lock_dir = Path("/tmp") / f"notion-agent-{os.getuid()}" / identity
+    lock_dir = lock_root() / identity
     with instance_lock(lock_dir), instance_lock(config.state_dir):
         yield
 
@@ -24,8 +38,21 @@ def instance_lock(state_dir: Path):
     state_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
     with (state_dir / "worker.lock").open("a+") as handle:
         try:
-            fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except BlockingIOError:
+            if sys.platform == "win32":
+                # msvcrt.locking locks a byte range from the current position and fails
+                # immediately with OSError when another worker already holds it. Keep the
+                # PID text after the locked byte so truncation never touches the lock.
+                handle.seek(0)
+                msvcrt.locking(handle.fileno(), msvcrt.LK_NBLCK, 1)
+                handle.seek(1)
+                handle.truncate()
+                handle.write(str(os.getpid()))
+                handle.flush()
+                yield
+                return
+            else:
+                fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except (BlockingIOError, OSError):
             raise RuntimeError("此 state_dir 已有 worker 运行") from None
         handle.seek(0)
         handle.truncate()
@@ -76,6 +103,12 @@ class Store:
     def triggered(self, page_id, comment_id, agent):
         return self.db.execute("SELECT 1 FROM comment_triggers WHERE page_id=? AND comment_id=? AND agent=?",
                                (page_id, comment_id, agent)).fetchone() is not None
+
+    def mark_triggered(self, page_id, trigger_id, agent, run_id):
+        """Remember an instruction that a regular (non-trigger) run already covers."""
+        with self.db:
+            self.db.execute("INSERT OR IGNORE INTO comment_triggers VALUES (?,?,?,?)",
+                            (page_id, trigger_id, agent, run_id))
 
     def steers(self, page_id=None, *, outstanding=False):
         query = "SELECT status, data FROM comment_steers"

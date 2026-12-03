@@ -11,7 +11,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 
-from .markdown import TIMELINE_SECTION_TITLE, heading_block, timeline_entry_block
+from .markdown import TIMELINE_SECTION_TITLE, heading_block, markdown_to_blocks, timeline_entry_block
 
 
 class NotionError(RuntimeError):
@@ -94,6 +94,7 @@ class Notion:
         self.source = data_source_id
         self.last_request = 0.0
         self.request_lock = Lock()
+        self._provisioned_rows = {}
 
     def request(self, method, path, body=None):
         """Retry reads/rate limits only. Ambiguous mutations reconcile on next scan."""
@@ -176,6 +177,78 @@ class Notion:
         if changes:
             self.request("PATCH", "data_sources/" + self.source, {"properties": changes})
 
+    def task_kind_options(self) -> list[str]:
+        schema = self.source_schema()["properties"]
+        options = schema.get("类型", {}).get("select", {}).get("options", [])
+        return [o["name"].strip() for o in options if o.get("name", "").strip()]
+
+    def register_kinds(self, kind_names):
+        schema = self.source_schema()["properties"]
+        options = schema.get("类型", {}).get("select", {}).get("options", [])
+        old = {o["name"] for o in options}
+        added = [{"name": n} for n in kind_names if n and n not in old]
+        if added:
+            kept = [dict(id=o["id"], name=o["name"], color=o["color"]) for o in options]
+            self.request("PATCH", "data_sources/" + self.source, {
+                "properties": {"类型": {"select": {"options": kept + added}}},
+            })
+
+    def sync_kinds(self, source_id, *, task_kinds=(), prompts_dir: Path | None = None, write_missing=True):
+        schema = self.request("GET", "data_sources/" + source_id)["properties"]
+        for name, kind in (("类型", "title"), ("说明", "rich_text")):
+            if schema.get(name, {}).get("type") != kind:
+                raise ValueError(f"类型配置表字段 {name} 必须为 {kind}")
+        body = {"page_size": 100}
+        rows = []
+        while True:
+            result = self.request("POST", f"data_sources/{source_id}/query", body)
+            rows.extend(result["results"])
+            if not result.get("has_more"):
+                break
+            body["start_cursor"] = result["next_cursor"]
+
+        from . import kinds as kind_defs
+
+        existing = {}
+        for row in rows:
+            if row.get("archived") or row.get("in_trash"):
+                continue
+            name = value(row, "类型").strip()
+            if name and name not in existing:
+                existing[name] = row
+
+        created_names = []
+        if write_missing:
+            for name in task_kinds:
+                clean = name.strip()
+                if not clean or clean in existing:
+                    continue
+                summary = kind_defs.default_kind_summary(clean)
+                created = self.request("POST", "pages", {
+                    "parent": {"type": "data_source_id", "data_source_id": source_id},
+                    "properties": {
+                        "类型": {"title": rich(clean)},
+                        "说明": {"rich_text": rich(summary)},
+                    },
+                })
+                existing[clean] = created
+                created_names.append(clean)
+
+            extra_in_table = [n for n in existing if task_kinds and n not in set(task_kinds)]
+            if extra_in_table:
+                self.register_kinds(extra_in_table)
+
+        entries = {
+            name: {
+                "name": name,
+                "page_id": row["id"],
+                "summary": value(row, "说明"),
+                "edited": row.get("last_edited_time"),
+            }
+            for name, row in existing.items()
+        }
+        return entries, created_names
+
     def query(self, machine_id, project_ids=None, status="待办"):
         if project_ids is not None and not project_ids:
             return []
@@ -210,9 +283,19 @@ class Notion:
                 raise ValueError(f"项目表字段 {name} 必须为 {kind}")
         body = {"filter": {"property": "执行机器", "rich_text": {"equals": machine_id}}, "page_size": 100}
         projects = {}
+        seen_ids = set()
         while True:
             result = self.request("POST", f"data_sources/{source_id}/query", body)
-            for row in result["results"]:
+            rows = list(result["results"])
+            if not result.get("has_more"):
+                for (src, pid), cached in self._provisioned_rows.items():
+                    if src == source_id and pid not in seen_ids:
+                        rows.append(cached)
+            for row in rows:
+                seen_ids.add(row["id"])
+                cached = self._provisioned_rows.get((source_id, row["id"]))
+                if cached and (not value(row, "执行机器") or not value(row, "本机目录")):
+                    row = cached
                 if row.get("archived") or row.get("in_trash"):
                     continue
                 if value(row, "执行机器") != machine_id:
@@ -232,6 +315,114 @@ class Notion:
             if not result.get("has_more"):
                 return projects
             body["start_cursor"] = result["next_cursor"]
+
+    def update_project(self, page_id, *, machine_id=None, path=None):
+        props = {}
+        if machine_id is not None:
+            props["执行机器"] = {"rich_text": rich(machine_id)}
+        if path is not None:
+            props["本机目录"] = {"rich_text": rich(path)}
+        return self.request("PATCH", "pages/" + page_id, {"properties": props})
+
+    def provision_projects(self, source_id, machine_id, *, by_id=False,
+                           projects_root=None, claim_unassigned=False, auto_create_dirs=False):
+        schema = self.request("GET", "data_sources/" + source_id)["properties"]
+        for name, kind in (("项目", "title"), ("执行机器", "rich_text"), ("本机目录", "rich_text")):
+            if schema.get(name, {}).get("type") != kind:
+                raise ValueError(f"项目表字段 {name} 必须为 {kind}")
+        routing = (
+            {"or": [
+                {"property": "执行机器", "rich_text": {"equals": machine_id}},
+                {"property": "执行机器", "rich_text": {"is_empty": True}},
+            ]}
+            if claim_unassigned
+            else {"property": "执行机器", "rich_text": {"equals": machine_id}}
+        )
+        body = {"filter": routing, "page_size": 100}
+        rows = []
+        while True:
+            result = self.request("POST", f"data_sources/{source_id}/query", body)
+            rows.extend(result["results"])
+            if not result.get("has_more"):
+                break
+            body["start_cursor"] = result["next_cursor"]
+
+        from . import workspace
+
+        active_rows = [
+            row for row in rows
+            if not row.get("archived") and not row.get("in_trash") and value(row, "项目").strip()
+        ]
+        claimed_dirs = {}
+        for row in active_rows:
+            row_machine = value(row, "执行机器").strip()
+            raw_path = value(row, "本机目录").strip()
+            if row_machine in (machine_id, "") and raw_path:
+                expanded = Path(raw_path).expanduser()
+                if expanded.is_absolute():
+                    claimed_dirs.setdefault(expanded.resolve(), row["id"])
+
+        projects = {}
+        provisioned = []
+        for row in active_rows:
+            row_machine = value(row, "执行机器").strip()
+            if row_machine not in (machine_id, "") or (row_machine == "" and not claim_unassigned):
+                continue
+            name = value(row, "项目").strip()
+            raw_path = value(row, "本机目录").strip()
+            if row_machine == "" and raw_path and not Path(raw_path).expanduser().is_absolute():
+                continue
+
+            path_str = raw_path
+            error = None
+            if not raw_path and projects_root is not None:
+                try:
+                    derived = workspace.project_dir_for_name(projects_root, name)
+                except ValueError as err:
+                    error = str(err)
+                else:
+                    owner = claimed_dirs.get(derived)
+                    if owner and owner != row["id"]:
+                        error = f"自动推导的项目目录与其他项目冲突：{derived}"
+                    else:
+                        try:
+                            workspace.ensure_project_dir(derived, projects_root=projects_root, allow_create=True)
+                        except (OSError, ValueError) as err:
+                            error = str(err)
+                        else:
+                            claimed_dirs[derived] = row["id"]
+                            path_str = str(derived)
+            elif raw_path and auto_create_dirs and Path(raw_path).expanduser().is_absolute():
+                try:
+                    workspace.ensure_project_dir(Path(raw_path), projects_root=projects_root, allow_create=True)
+                except (OSError, ValueError) as err:
+                    error = str(err)
+
+            if row_machine == "" and (error or not path_str):
+                continue
+
+            patch_machine = machine_id if row_machine == "" else None
+            patch_path = path_str if (not error and path_str and path_str != raw_path) else None
+            if patch_machine is not None or patch_path is not None:
+                row = self.update_project(row["id"], machine_id=patch_machine, path=patch_path)
+                self._provisioned_rows[(source_id, row["id"])] = row
+                provisioned.append((name, machine_id, path_str))
+
+            entry = {
+                "path": path_str,
+                "notion_page_id": row["id"],
+                "notion_last_edited_time": row.get("last_edited_time"),
+                "name": name,
+                "machine_id": machine_id,
+            }
+            if error:
+                entry["error"] = error
+            elif not path_str or not Path(path_str).expanduser().is_absolute():
+                entry["error"] = "Notion 项目配置需要填写本机绝对目录"
+            if not by_id and name in projects:
+                entry["error"] = "Notion 中此项目在本机有多条配置，请保留一条"
+            projects[row["id"] if by_id else name] = entry
+        return projects, provisioned
 
     def page(self, page_id):
         return self.request("GET", "pages/" + page_id)

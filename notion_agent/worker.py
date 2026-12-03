@@ -11,18 +11,18 @@ import uuid
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
-from . import workspace
+from . import kinds, project_sync, workspace
 from .config import AGENT_NAMES, agent_supported, load
 from .notion import assignee, assignee_property, value, project_key, text_of, NotionError
 from .progress import AgyProgressStream, PROGRESS_MESSAGE, file_summary
-from .runners import execute, json_events, process_alive, parse_events
+from .runners import child_environment, execute, json_events, process_alive, parse_events
 
 log = logging.getLogger(__name__)
 
 # A sealed run waiting for reconciliation blocks only its own issue, silently.
 WAITING = "存在未结束的本地运行，等待对账"
 MANUAL = "未指定自动执行的 Agent"
-AGY_MAC_ONLY = "agy 仅在 macOS 启用"
+AGY_MAC_ONLY = "agy 仅在 macOS 和 Windows 启用"
 AGENT_ALIASES = {"codex": "Codex", "claude": "Claude Code", "claude code": "Claude Code", "agy": "agy"}
 AGENT_ALIAS_PATTERN = r"codex|claude(?:[ \t]+code)?|agy"
 
@@ -48,6 +48,8 @@ def timeline_stage_label(run, *, succeeded):
         label = "自动" + automatic["kind"]
         return label if succeeded else f"{label} · 需处理"
     if run.get("trigger"):
+        if not run.get("follow_up"):
+            return "首轮交付" if run.get("target_status") == "待我验收" else "首轮回复 · 需处理"
         ok = succeeded and (not run.get("primary", True) or run.get("target_status") == "待我验收")
         return "续聊回复" if ok else "续聊回复 · 需处理"
     return "首轮交付" if run.get("target_status") == "待我验收" else "首轮回复 · 需处理"
@@ -128,6 +130,7 @@ def fingerprint(snapshot):
 
 def prompt_for(run, *, agy_enabled=False):
     task = run["snapshot"]
+    kind_name = (task.get("kind") or "").strip()
     progress = ""
     if run.get("primary", True) and run.get("run_dir"):
         example = {"percent": 40, "remaining_minutes": 8, "stage": "正在补充集成测试"}
@@ -146,6 +149,7 @@ def prompt_for(run, *, agy_enabled=False):
         )
     prompt = f"""你正在执行由用户通过 Notion 明确派发给本机的任务。
 任务：{task['title']}
+任务类型：{kind_name or '未指定'}
 Notion issue：https://www.notion.so/{run['page_id'].replace('-', '')}
 运行 ID：{run['id']}
 机器：{run['machine']}；快照时间：{run['started_at']}
@@ -160,8 +164,7 @@ Notion issue：https://www.notion.so/{run['page_id'].replace('-', '')}
 最后单独输出一行机器可读 JSON：
 {{"task_outcome":"ready_for_review","tests":"实际测试事实","limitations":"剩余限制"}}
 如果未完成任务或需要用户输入，task_outcome 用 needs_attention。
-只有任务验收条件满足时才用 ready_for_review。无需测试的调研任务说明不适用。
-
+只有任务验收条件满足时才用 ready_for_review。代码任务请如实报告测试命令与输出；无需命令测试的调研/学习等任务在 tests 中说明核查事实或不适用。
 {progress}--- 用户的任务正文 ---
 {task['body']}
 """
@@ -178,18 +181,42 @@ Notion issue：https://www.notion.so/{run['page_id'].replace('-', '')}
                    + action["sender"] + " 的交办或回传如下。以本轮要求为准。\n"
                    + text_of(run["trigger"]["rich_text"]) + "\n")
     elif run.get("trigger"):
-        prompt += ("\n--- 评论续办 ---\n"
-                   + ("你是本 issue 的主 Agent，服务根据你的结果更新状态。\n" if run["primary"] else
-                      "你是附属 Agent，只完成本次评论要求并回复；服务不会用你的结果修改 issue 状态。\n")
-                   + "原正文和历史回复是上下文，不要重新执行已完成的步骤。本次执行以最新用户评论为准。\n"
+        from_body = run["trigger"].get("source") == "body"
+        if from_body:
+            prompt += "\n--- 正文指令 ---\n" if not run.get("follow_up") else "\n--- 正文指令续办 ---\n"
+        else:
+            prompt += "\n--- 评论续办 ---\n"
+        prompt += (
+                   ("你是本 issue 的主 Agent，服务根据你的结果更新状态。\n" if run["primary"] else
+                    "你是附属 Agent，只完成本次评论要求并回复；服务不会用你的结果修改 issue 状态。\n")
+                   + ("原正文和历史回复是上下文，不要重新执行已完成的步骤。本次执行以正文里最新一段 @ 指令为准。\n"
+                      if from_body else
+                      "原正文和历史回复是上下文，不要重新执行已完成的步骤。本次执行以最新用户评论为准。\n")
                    + "--- 相关历史（可能截断）---\n" + run.get("context", "")
-                   + "\n--- 本次用户评论 ---\n" + text_of(run["trigger"].get("rich_text", [])) + "\n")
+                   + ("\n--- 本次编辑区指令（正文）---\n" if from_body else "\n--- 本次用户评论 ---\n")
+                   + text_of(run["trigger"].get("rich_text", [])) + "\n")
     return prompt
 
 
 def mentioned_agents(text):
     names = re.findall(rf"(?<![A-Za-z0-9_@])@({AGENT_ALIAS_PATTERN})(?![A-Za-z0-9_-])", text, re.I)
     return list(dict.fromkeys(AGENT_ALIASES[re.sub(r"[ \t]+", " ", n.lower())] for n in names))
+
+
+def body_instructions(body):
+    """Paragraphs of the page body that assign work: (paragraph text, mentioned agents)."""
+    found = []
+    for line in body.splitlines():
+        text = line.strip()
+        agents = mentioned_agents(text) if text else []
+        if agents:
+            found.append((text, agents))
+    return found
+
+
+def body_trigger_id(text):
+    # Editing the paragraph yields a new id, which is how a body instruction is re-issued.
+    return "body:" + hashlib.sha256(text.encode("utf-8")).hexdigest()[:16]
 
 
 def outcome(answer):
@@ -249,6 +276,7 @@ class Worker:
         self.turns = {}
         self.agy_progress_streams = {}
         self.claim_notice_task = None
+        self.kind_pages = {}
 
     def effective_page(self, page):
         """Overlay the three inheritable fields on a copy of the child."""
@@ -339,9 +367,9 @@ class Worker:
             return "项目尚未注册到本机"
         if project.get("machine_id", c.machine_id) != c.machine_id:
             return "项目不属于本机"
-        kind = value(page, "类型")
-        if kind not in ("代码", "调研"):
-            return "类型必须为代码或调研"
+        kind = value(page, "类型").strip()
+        if not kind:
+            return "请选择任务类型"
         try:
             workspace.validate(project, kind)
         except ValueError as e:
@@ -355,18 +383,94 @@ class Worker:
         return ""
 
     def refresh_projects(self, sync=False):
+        c = self.config
+        auto = sync and bool(c.projects_root or c.auto_create_project_dirs or c.claim_unassigned_projects)
         relation = getattr(self.notion, "project_property_type", None) == "relation"
         target = getattr(self.notion, "project_relation_target", None)
         if relation:
-            source = self.config.projects_data_source_id or target
+            source = c.projects_data_source_id or target
             if not source or (target and target != source):
                 raise ValueError("任务项目关联目标与项目配置数据源不一致")
-            self.config.projects = self.notion.projects(source, self.config.machine_id, by_id=True)
+            if auto and hasattr(self.notion, "provision_projects"):
+                c.projects, provisioned = self.notion.provision_projects(
+                    source, c.machine_id, by_id=True,
+                    projects_root=c.projects_root,
+                    claim_unassigned=c.claim_unassigned_projects,
+                    auto_create_dirs=c.auto_create_project_dirs,
+                )
+                for name, machine, path in provisioned:
+                    log.info("自动初始化项目 %s：机器 %s，目录 %s", name, machine, path)
+            else:
+                c.projects = self.notion.projects(source, c.machine_id, by_id=True)
             return
-        if self.config.projects_data_source_id:
-            self.config.projects = self.notion.projects(self.config.projects_data_source_id, self.config.machine_id)
+        if c.projects_data_source_id:
+            if auto and hasattr(self.notion, "provision_projects"):
+                c.projects, provisioned = self.notion.provision_projects(
+                    c.projects_data_source_id, c.machine_id,
+                    projects_root=c.projects_root,
+                    claim_unassigned=c.claim_unassigned_projects,
+                    auto_create_dirs=c.auto_create_project_dirs,
+                )
+                for name, machine, path in provisioned:
+                    log.info("自动初始化项目 %s：机器 %s，目录 %s", name, machine, path)
+            else:
+                c.projects = self.notion.projects(c.projects_data_source_id, c.machine_id)
             if sync:
-                self.notion.register(self.config.machine_id, list(self.config.projects))
+                self.notion.register(c.machine_id, list(c.projects))
+
+    async def sync_ide_projects(self):
+        c = self.config
+        if not c.sync_ide_projects:
+            return
+        agy_cfg = c.agents.get("agy")
+        agy_on = bool(agent_supported("agy") and agy_cfg and agy_cfg.get("enabled", True))
+        codex_cfg = c.agents.get("Codex")
+        codex_on = bool(codex_cfg and codex_cfg.get("enabled", True) and os.access(codex_cfg["command"], os.X_OK))
+
+        for key, proj in c.projects.items():
+            if proj.get("error") or not proj.get("path"):
+                continue
+            folder = Path(proj["path"]).expanduser()
+            if not folder.is_dir():
+                continue
+            name = (proj.get("name") or key).strip() or folder.name
+            norm = project_sync.norm_path_key(folder)
+            if agy_on:
+                try:
+                    pid, created = await asyncio.to_thread(project_sync.ensure_agy_project, name, folder)
+                    if created:
+                        log.info("已新增 Antigravity Project：%s <-> %s (%s)", name, folder, pid)
+                except Exception as err:
+                    log.warning("同步 Antigravity Project 失败 (%s)：%s", name, err)
+            if codex_on:
+                meta_key = f"ide-project:codex:{norm}"
+                cached = self.store.metadata(meta_key)
+                if not cached or not cached.get("project_id"):
+                    idem = f"notion-project:{proj.get('notion_page_id') or folder.as_posix().lower()}"
+                    env = child_environment(c, "Codex", codex_cfg)
+                    try:
+                        pid, created = await project_sync.sync_codex_project_standalone(
+                            codex_cfg["command"], env, name, folder, idempotency_key=idem
+                        )
+                    except Exception as err:
+                        log.warning("同步 Codex Project 失败 (%s)：%s", name, err)
+                    else:
+                        self.store.save_metadata(meta_key, {"project_id": pid, "name": name, "path": str(folder.resolve())})
+                        if created:
+                            log.info("已新增 Codex Project：%s <-> %s (%s)", name, folder, pid)
+
+    def refresh_kinds(self, sync=False):
+        c = self.config
+        if c.kinds_data_source_id and hasattr(self.notion, "sync_kinds"):
+            task_kinds = self.notion.task_kind_options() if hasattr(self.notion, "task_kind_options") else ()
+            self.kind_pages, created = self.notion.sync_kinds(
+                c.kinds_data_source_id,
+                task_kinds=task_kinds,
+                prompts_dir=c.kind_prompts_dir,
+                write_missing=sync,
+            )
+            for name in created:
+                log.info("自动初始化任务类型 %s 并生成提示词页面", name)
 
     def route_matches(self, page, run):
         page = self.effective_page(page)
@@ -391,9 +495,8 @@ class Worker:
         if prelaunch_failure:
             run["prelaunch_failure"] = prelaunch_failure
         session = run.get("session_id")
-        verify_resume = run.get("automatic") and run.get("protocol_success")
-        if run["agent"] == "agy":
-            verify_resume = session or run.get("protocol_success")
+        # Whenever a session was resumed, the CLI must confirm that very session, for every agent.
+        verify_resume = bool(run.get("resume_session_id")) and (run.get("protocol_success") or bool(session))
         if verify_resume and run.get("resume_session_id") and session != run["resume_session_id"]:
             run["error"] = "CLI 未确认恢复指定的原会话"
             run["session_id"] = None
@@ -416,7 +519,9 @@ class Worker:
             answer = readable_answer(run["answer"]) if "final_answer" in run else final_reply
             answer = answer or "这次没能完成任务，需要你确认后再继续。"
             if step := run.get("prelaunch_failure"):
-                answer = f"Agent 尚未启动，失败环节为{step}。请核对并修正该环节，再新增评论用 @ 点名 Agent 重试。"
+                retry = ("再在正文新增一行 @ 点名 Agent" if run.get("trigger", {}).get("source") == "body"
+                         else "再新增评论用 @ 点名 Agent")
+                answer = f"Agent 尚未启动，失败环节为{step}。请核对并修正该环节，{retry}重试。"
             elif run.get("error") and run.get("answer"):
                 answer = "这次执行中断了，以下是已保存的回复，尚需核对：\n\n" + answer
             succeeded = run.get("exit_code") == 0 and run.get("protocol_success") and not run.get("error")
@@ -695,7 +800,7 @@ class Worker:
         if operation.get("written") or operation.get("block_id"):
             return
         ts = format_timeline_time(trigger.get("created_time") or run["started_at"])
-        meta = f"{ts} · 评论"
+        meta = f"{ts} · " + ("编辑区" if trigger.get("source") == "body" else "评论")
         text = text_of(trigger.get("rich_text", [])).strip()
         self.notion.append_timeline_entry(
             section_id, "用户", meta, text, operation,
@@ -785,6 +890,10 @@ class Worker:
         if not body.strip() and not trigger:
             self.reject(page, "任务正文不能为空")
             return
+        if trigger and trigger.get("source") == "body":
+            # The instruction paragraph is passed as the trigger; keep it out of the task body.
+            instruction = text_of(trigger.get("rich_text", [])).strip()
+            body = "\n".join(line for line in body.splitlines() if line.strip() != instruction)
         snapshot = task_snapshot(page, body)
         history = self.store.history(page["id"])
         owner = history[0]["agent"] if history else (agent or snapshot["agent"])
@@ -795,10 +904,13 @@ class Worker:
                 raise ValueError("项目路由或目录已变化")
             if not snapshot["delegation_allowed"]:
                 raise ValueError("此卡已关闭转派")
-        previous = next((r for r in reversed(history) if r["agent"] == agent and not no_session_created(r)),
-                        None) if trigger else None
+        run_agent = agent or snapshot["agent"]
+        # Every instruction on this card for the same agent continues that agent's existing
+        # CLI session, whether it arrived as a body paragraph, a comment or a re-dispatch.
+        previous = next((r for r in reversed(history) if r["agent"] == run_agent and not no_session_created(r)),
+                        None)
         if steer_source:
-            previous = steer_resume_source(history, steer_source, agent)
+            previous = steer_resume_source(history, steer_source, run_agent)
             if not previous:
                 raise ValueError("补充指令所绑定的原会话无法确认")
         if automatic and automatic["kind"] == "续跑":
@@ -808,7 +920,7 @@ class Worker:
         if previous and (previous["snapshot"]["project"] != snapshot["project"]
                          or Path(previous.get("workspace") or previous["project_settings"]["path"]).resolve()
                          != Path(self.config.projects[snapshot["project"]]["path"]).expanduser().resolve()):
-            raise ValueError("评论续办的项目或目录已变化；请先人工核对原会话")
+            raise ValueError("续办的项目或目录已变化；请先人工核对原会话")
         previous_session = (previous.get("session_id") or previous.get("resume_session_id")) if previous else None
         if previous and not previous_session:
             raise ValueError("原 Agent 会话 ID 缺失，不能保证继续同一会话；请人工核对")
@@ -861,7 +973,7 @@ class Worker:
         run_dir.mkdir(parents=True, mode=0o700)
         run = {"id": run_id, "page_id": page["id"], "phase": "claimed", "snapshot": snapshot,
                "snapshot_hash": fingerprint(snapshot), "machine": self.config.machine_id,
-               "agent": agent or snapshot["agent"], "agent_settings": self.config.agents[agent or snapshot["agent"]],
+               "agent": run_agent, "agent_settings": self.config.agents[run_agent],
                "project_settings": project,
                "run_dir": str(run_dir), "started_at": started_at, "delivery_format": "page_timeline",
                "workspace_guide": {"page_id": self.config.agent_guide_page_id, "content": guide},
@@ -873,13 +985,21 @@ class Worker:
         if trigger:
             run.update(trigger=trigger, agent=agent, agent_settings=self.config.agents[agent],
                        route_agent=snapshot["agent"], discussion_id=trigger.get("discussion_id"),
-                       resume_session_id=previous_session)
+                       resume_session_id=previous_session, follow_up=bool(history))
+        elif previous_session:
+            run["resume_session_id"] = previous_session
         if trigger and not automatic:
             run["context"] = ("\n\n".join(f"{r['agent']}：{readable_answer(r.get('answer', ''))}" for r in history)[-48000:]
-                       + "\n\n可见评论：\n" + "\n".join(text_of(c.get("rich_text", [])) for c in comments)[-24000:])
+                       + ("\n\n可见评论：\n" + "\n".join(text_of(c.get("rich_text", [])) for c in comments)[-24000:]
+                          if comments else ""))
         if automatic:
             run["automatic"] = automatic
         self.store.put(run)
+        if not trigger:
+            # The regular first round already executes the whole body, including its @ lines.
+            for text, agents in body_instructions(body):
+                if run["agent"] in agents:
+                    self.store.mark_triggered(page["id"], body_trigger_id(text), run["agent"], run_id)
         (run_dir / "snapshot.json").write_text(json.dumps(run, ensure_ascii=False, indent=2))
         # Ambiguous claim response leaves a durable claimed record; recovery will reconcile, not launch.
         if primary:
@@ -984,6 +1104,9 @@ class Worker:
             if background and len(self.jobs) >= self.config.max_parallel_projects:
                 return []
         self.refresh_projects(sync=not dry_run)
+        if not dry_run:
+            await self.sync_ide_projects()
+        self.refresh_kinds(sync=not dry_run)
         if not dry_run and await self.scan_comments(background=background):
             return []
         if getattr(self.notion, "project_property_type", None) == "relation":
@@ -1155,11 +1278,58 @@ class Worker:
                 page = self.effective_page(page)
                 if self.foreign_child_project(page) or (background and self.project_busy(page)):
                     continue
-                if await self.scan_page_comments(page, since, background):
+                if await self.scan_page_triggers(page, since, background):
                     return True
             except Exception as error:
-                log.error("任务 %s 评论处理失败，只影响该任务：%s: %s", page["id"], type(error).__name__, error)
+                log.error("任务 %s 指令处理失败，只影响该任务：%s: %s", page["id"], type(error).__name__, error)
                 if len(self.store.history(page["id"])) != claimed:
+                    return True
+        return False
+
+    # Historical name; the trigger source is now configurable (body by default).
+    scan_triggers = scan_comments
+
+    async def scan_page_triggers(self, page, since, background):
+        source = self.config.trigger_source
+        if source in ("body", "both") and await self.scan_page_body(page, background):
+            return True
+        if source in ("comments", "both") and await self.scan_page_comments(page, since, background):
+            return True
+        return await self.scan_actions(page, background)
+
+    async def scan_page_body(self, page, background):
+        """Assign work from the page body: a paragraph containing @codex / @agy is the instruction."""
+        if value(page, "状态") == "草稿":
+            return False  # Still drafting; the first round starts when the card becomes 待办.
+        try:
+            body = self.notion.body(page["id"])
+        except ValueError as error:
+            log.info("任务 %s 正文暂不能解析，本轮跳过正文指令：%s", page["id"], error)
+            return False
+        instructions = body_instructions(body)
+        if not instructions:
+            return False
+        history = self.store.history(page["id"])
+        for text, agents in instructions:
+            for agent in agents:
+                key = body_trigger_id(text)
+                if self.store.triggered(page["id"], key, agent):
+                    continue
+                # A card that never ran is handled by the regular first round of its assignee.
+                if not history and agent == assignee(page):
+                    continue
+                if (reason := self.candidate(page, agent)) in (WAITING, AGY_MAC_ONLY):
+                    continue
+                trigger = {"id": key, "source": "body", "rich_text": [{"plain_text": text}],
+                           "created_time": page.get("last_edited_time")}
+                if reason:
+                    self.comment_problem(page, trigger, agent, reason)
+                    continue
+                try:
+                    await self.accept(page, trigger, agent, (), background=background)
+                except ValueError as error:
+                    self.comment_problem(page, trigger, agent, str(error))
+                if self.store.triggered(page["id"], key, agent):
                     return True
         return False
 
@@ -1221,7 +1391,7 @@ class Worker:
                         item["status"] = "claimed"
                         await self.steer_notice(item)
                     return True
-        return await self.scan_actions(page, background)
+        return False
 
     async def scan_actions(self, page, background):
         history = self.store.history(page["id"])

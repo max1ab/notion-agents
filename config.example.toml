@@ -3,6 +3,8 @@ machine_id = "macbook"
 data_source_id = "00000000-0000-0000-0000-000000000000"
 # 填写 Notion 项目表的数据源 ID 后，项目目录从该表读取。
 projects_data_source_id = ""
+# 可选：填写 Notion「Agent 类型配置」数据源 ID 后，任务看板的类型选项与类型提示词自动双向同步。
+kinds_data_source_id = ""
 # 可选：工作区 Agent.md 页面 ID，新任务读取为协作说明。
 agent_guide_page_id = ""
 # 可选：执行记录表的数据源 ID，每次派单或评论续聊记录一行。
@@ -15,6 +17,16 @@ max_parallel_projects = 2
 token_env = "NOTION_TOKEN"
 env_file = ".env"
 comments = true
+# 派发指令来源：both = 正文段落 + 页面评论（默认）；body = 仅正文里的 @codex / @agy 段落；comments = 仅评论。
+# 同一张卡上同一个 Agent 的所有指令都在同一个 CLI 会话里续聊。
+trigger_source = "both"
+# 可选：新建项目未填「本机目录」时，默认在此根目录下按项目名自动建文件夹并回写 Notion。
+projects_root = ""
+auto_create_project_dirs = false
+# 可选：单主力机设为 true 时，Notion 项目表中「执行机器」为空的新项目自动由本机认领。
+claim_unassigned_projects = false
+# 可选：自动将本机项目同步为 Antigravity Project 和 Codex Project，并将对话绑定到对应 Project。
+sync_ide_projects = false
 
 [agents.Codex]
 command = "/opt/homebrew/bin/codex"
