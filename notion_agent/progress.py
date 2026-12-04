@@ -2,8 +2,6 @@ from __future__ import annotations
 
 import json
 import math
-import os
-import stat
 
 
 PROGRESS_MESSAGE = "notion_progress"
@@ -41,23 +39,11 @@ def format_progress(report, elapsed):
     return f"{bar} {percent}% · {stage} · {eta}"
 
 
-def file_summary(path, current_time):
-    try:
-        descriptor = os.open(path, os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW)
-        with os.fdopen(descriptor, "rb") as report:
-            info = os.fstat(report.fileno())
-            if not stat.S_ISREG(info.st_mode) or info.st_size > MAX_REPORT_SIZE:
-                return None
-            fields = report_fields(json.loads(report.read(MAX_REPORT_SIZE)))
-    except (OSError, ValueError, RecursionError):
-        return None
-    return format_progress(fields, current_time - info.st_mtime)
+class ProgressStream:
+    """Read one run's assistant messages from its CLI event log."""
 
-
-class AgyProgressStream:
-    """Read assistant text from both agy protocols without consuming tool output."""
-
-    def __init__(self):
+    def __init__(self, agent):
+        self.agent = agent
         self.offset = 0
         self.partial = ""
         self.report = None
@@ -84,6 +70,31 @@ class AgyProgressStream:
                     self.report = fields
                     self.received_at = current_time
 
+    def read_event(self, event, current_time):
+        if self.agent == "Codex":
+            # The App Server bridge normalizes completed messages to the exec format.
+            if event.get("type") == "item.completed":
+                item = event.get("item") or {}
+                if item.get("type") == "agent_message":
+                    self.read_text(item.get("text"), True, current_time)
+        elif self.agent == "Claude Code":
+            if event.get("type") == "assistant" and not event.get("parent_tool_use_id"):
+                message = event.get("message") or {}
+                for block in message.get("content") or ():
+                    if isinstance(block, dict) and block.get("type") == "text":
+                        self.read_text(block.get("text"), True, current_time)
+        elif event.get("event") == "step_update":
+            update = event.get("step_update") or {}
+            if update.get("step_type") == "agent_response":
+                self.read_text(update.get("text_delta"), update.get("state") == "DONE", current_time)
+        elif event.get("method") == "session/update":
+            update = (event.get("params") or {}).get("update") or {}
+            kind = update.get("sessionUpdate")
+            if kind == "agent_message_chunk":
+                self.read_text((update.get("content") or {}).get("text"), False, current_time)
+            elif kind == "tool_call":
+                self.read_text("", True, current_time)
+
     def summary(self, path, current_time):
         try:
             with path.open("rb") as events:
@@ -96,19 +107,8 @@ class AgyProgressStream:
                         event = json.loads(line)
                     except (ValueError, RecursionError):
                         continue
-                    if not isinstance(event, dict):
-                        continue
-                    if event.get("event") == "step_update":
-                        update = event.get("step_update") or {}
-                        if update.get("step_type") == "agent_response":
-                            self.read_text(update.get("text_delta") or "", update.get("state") == "DONE", current_time)
-                    elif event.get("method") == "session/update":
-                        update = (event.get("params") or {}).get("update") or {}
-                        kind = update.get("sessionUpdate")
-                        if kind == "agent_message_chunk":
-                            self.read_text((update.get("content") or {}).get("text") or "", False, current_time)
-                        elif kind == "tool_call":
-                            self.read_text("", True, current_time)
+                    if isinstance(event, dict):
+                        self.read_event(event, current_time)
         except OSError:
             pass
         return format_progress(self.report, current_time - self.received_at)

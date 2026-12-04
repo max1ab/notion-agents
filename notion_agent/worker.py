@@ -14,7 +14,7 @@ from pathlib import Path
 from . import workspace
 from .config import AGENT_NAMES, agent_supported, load
 from .notion import assignee, assignee_property, value, project_key, text_of, NotionError
-from .progress import AgyProgressStream, PROGRESS_MESSAGE, file_summary
+from .progress import ProgressStream, PROGRESS_MESSAGE
 from .runners import execute, json_events, process_alive, parse_events
 
 log = logging.getLogger(__name__)
@@ -129,17 +129,12 @@ def fingerprint(snapshot):
 def prompt_for(run, *, agy_enabled=False):
     task = run["snapshot"]
     progress = ""
-    if run.get("primary", True) and run.get("run_dir"):
-        example = {"percent": 40, "remaining_minutes": 8, "stage": "正在补充集成测试"}
-        if run["agent"] == "agy":
-            example = {"type": PROGRESS_MESSAGE, **example}
-            delivery = "直接在助理消息中输出一行进度 JSON，单独成行并以换行结束。调度器负责接收和回写。"
-        else:
-            path = Path(run["run_dir"]) / "progress.json"
-            delivery = f"将最新进度写入 {path}。先写同目录临时文件，再原子替换目标文件。"
+    if run.get("primary", True):
+        example = {"type": PROGRESS_MESSAGE, "percent": 40, "remaining_minutes": 8, "stage": "正在补充集成测试"}
         progress = (
-            f"执行进度：开工制定计划后、阶段变化时，或继续工作约三分钟后有机会时，"
-            f"{delivery}\n内容示例：{json.dumps(example, ensure_ascii=False)}。"
+            "执行进度：开工后先报一次，再开始第一项耗时操作。阶段变化时，或继续工作约三分钟后有机会时，"
+            "再次上报。每次直接在助理消息中输出一行进度 JSON，单独成行并以换行结束。调度器负责接收和回写。\n"
+            f"内容示例：{json.dumps(example, ensure_ascii=False)}。"
             "进度用 0 到 99 的整数，预计剩余时间用 1 到 1440 的整数分钟，无法估计时用 null。"
             "按实际完成的工作估计，阶段用一句用户可见且不含私密信息的描述。"
             "进度无法上报时继续执行任务。\n\n"
@@ -247,7 +242,7 @@ class Worker:
         self.runner = runner
         self.jobs = {}
         self.turns = {}
-        self.agy_progress_streams = {}
+        self.progress_streams = {}
         self.claim_notice_task = None
 
     def effective_page(self, page):
@@ -307,7 +302,7 @@ class Worker:
     def finish_job(self, run_id, task):
         self.jobs.pop(run_id)
         self.turns.pop(run_id, None)
-        self.agy_progress_streams.pop(run_id, None)
+        self.progress_streams.pop(run_id, None)
         if not task.cancelled() and (error := task.exception()) is not None:
             log.error("运行 %s 等待恢复：%s: %s", run_id, type(error).__name__, error)
 
@@ -946,14 +941,10 @@ class Worker:
         for run, task in self.jobs.values():
             if task.done() or run["phase"] != "running" or not run.get("primary", True):
                 continue
-            path = Path(run["run_dir"])
-            if run["agent"] == "agy":
-                stream = self.agy_progress_streams.get(run["id"])
-                if stream is None:
-                    stream = self.agy_progress_streams[run["id"]] = AgyProgressStream()
-                summary = stream.summary(path / "events.jsonl", current_time)
-            else:
-                summary = file_summary(path / "progress.json", current_time)
+            stream = self.progress_streams.get(run["id"])
+            if stream is None:
+                stream = self.progress_streams[run["id"]] = ProgressStream(run["agent"])
+            summary = stream.summary(Path(run["run_dir"]) / "events.jsonl", current_time)
             if summary is None or summary == run.get("last_progress_summary"):
                 continue
             try:
