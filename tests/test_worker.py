@@ -671,6 +671,8 @@ else:
             await worker.scan()
         self.assertEqual(self.calls, 2)
         self.assertIn("自动派单失败：会话无法恢复", self.notion.timeline_text())
+        self.assertEqual(value(self.notion.p, "状态"), "需处理")
+        self.assertEqual(value(self.notion.p, "最近运行 ID"), self.store.all()[-1]["id"])
 
     async def test_callback_also_checks_checkbox(self):
         self.enable_claude()
@@ -1476,23 +1478,33 @@ print(json.dumps({"type": "result", "subtype": "success", "session_id": "claude-
     async def test_auxiliary_claude_creation_resume_and_owner_return(self):
         self.config.agents["Claude Code"]["command"] = "/usr/bin/true"
         await self.worker().scan()
-        owner_id = value(self.notion.p, "最近运行 ID")
-        writes = len(self.notion.writes)
+        owner = self.store.latest("page-1")
+
+        async def review(config, run, store):
+            self.assertEqual(value(self.notion.p, "状态"), "执行中")
+            self.assertEqual(value(self.notion.p, "最近运行 ID"), run["id"])
+            self.assertIn("Claude Code", value(self.notion.p, "运行摘要"))
+            self.assertIn("执行进度", prompt_for(run))
+            await self.fake_runner(config, run, store)
+
         self.incoming("@claude review 当前改动")
-        await self.worker().scan()
+        await Worker(self.config, self.notion, self.store, review).scan()
         auxiliary = self.store.all()[-1]
         self.assertEqual(auxiliary["agent"], "Claude Code")
         self.assertFalse(auxiliary["primary"])
         self.assertIsNone(auxiliary["resume_session_id"])
-        self.assertEqual(value(self.notion.p, "最近运行 ID"), owner_id)
-        self.assertEqual(len(self.notion.writes), writes)
+        self.assertEqual(value(self.notion.p, "最近运行 ID"), auxiliary["id"])
+        self.assertEqual(value(self.notion.p, "状态"), "待我验收")
+        self.assertEqual(value(self.notion.p, "执行 Agent"), "Codex")
         self.assertIn("结论：通过", auxiliary["context"])
         self.incoming("@claude 再看一遍", "human-2")
         await self.worker().scan()
         self.assertEqual(self.store.all()[-1]["resume_session_id"], auxiliary["session_id"])
         self.incoming("@codex 修正 review 发现", "human-3")
         await self.worker().scan()
-        self.assertTrue(self.store.all()[-1]["primary"])
+        resumed = self.store.all()[-1]
+        self.assertTrue(resumed["primary"])
+        self.assertEqual(resumed["resume_session_id"], owner["session_id"])
         self.assertEqual(self.calls, 4)
 
     async def test_draft_comment_can_start_with_empty_body(self):
@@ -1562,6 +1574,25 @@ print(json.dumps({"type": "result", "subtype": "success", "session_id": "claude-
         self.assertEqual(self.calls, 2)
         self.assertEqual(self.store.all()[-1]["phase"], "complete")
 
+    async def test_legacy_auxiliary_delivery_after_restart_keeps_card_receipt(self):
+        self.enable_claude()
+        await self.worker().scan()
+        owner_id = value(self.notion.p, "最近运行 ID")
+        self.incoming("@claude review")
+        self.notion.fail_delivery_once = True
+        await self.worker().scan()
+        legacy_run = self.assert_delivery_pending()
+        legacy_run.pop("updates_issue_status")
+        self.store.put(legacy_run)
+        self.notion.update("page-1", status="完成", run_id=owner_id)
+
+        self.restart()
+        await self.worker().scan()
+        self.assertEqual(self.store.get(legacy_run["id"])["phase"], "complete")
+        self.assertEqual(self.calls, 2)
+        self.assertEqual(value(self.notion.p, "最近运行 ID"), owner_id)
+        self.assertEqual(value(self.notion.p, "状态"), "完成")
+
     async def test_missing_session_fails_closed_with_readable_notice(self):
         await self.worker().scan()
         run = self.store.all()[0]
@@ -1581,11 +1612,14 @@ print(json.dumps({"type": "result", "subtype": "success", "session_id": "claude-
 
     async def test_legacy_users_me_failure_allows_next_claude_mention_as_first_launch(self):
         await self.worker().scan()  # Codex is the primary Agent.
+        owner_id = value(self.notion.p, "最近运行 ID")
         self.enable_claude()
         old_trigger = self.incoming("@claude 第一次派单")
 
         async def save_old_run(run, _config):
+            run.pop("updates_issue_status")
             self.record_legacy_users_me_failure(run)
+            self.notion.update("page-1", status="待我验收", run_id=owner_id)
 
         worker = self.worker()
         with patch.object(worker, "run_claimed", side_effect=save_old_run):
@@ -1596,14 +1630,14 @@ print(json.dumps({"type": "result", "subtype": "success", "session_id": "claude-
         await self.worker().scan()
         await self.worker().scan()
 
-        primary, old, fresh = self.store.all()
+        _, old, fresh = self.store.all()
         self.assertEqual(self.calls, 2)
         self.assertEqual(fresh["agent"], "Claude Code")
         self.assertIsNone(fresh["resume_session_id"])
         self.assertEqual(fresh["session_id"], "actual-session")
         self.assertNotIn("session_id", old)
         self.assertFalse(fresh["primary"])
-        self.assertEqual(value(self.notion.p, "最近运行 ID"), primary["id"])
+        self.assertEqual(value(self.notion.p, "最近运行 ID"), fresh["id"])
 
     async def test_legacy_prelaunch_failure_does_not_hide_a_potential_older_session(self):
         await self.worker().scan()
@@ -1710,17 +1744,16 @@ print(json.dumps({"type": "result", "subtype": "success", "session_id": "claude-
         self.assertFalse(self.notion.writes)
         self.assertFalse(self.notion.comments)
 
-    async def test_auxiliary_failure_preserves_issue_status(self):
+    async def test_auxiliary_failure_updates_issue_status(self):
         self.config.agents["Claude Code"]["command"] = "/usr/bin/true"
         await self.worker().scan()
-        before = copy.deepcopy(self.notion.p)
         async def fail(config, run, store):
             run.update(exit_code=1, protocol_success=False, answer="review 失败，请检查权限")
         self.incoming("@claude review")
         await Worker(self.config, self.notion, self.store, fail).scan()
-        for name in ("最近耗时（秒）", "累计耗时（秒）", "执行次数"):
-            before["properties"][name] = self.notion.p["properties"][name]
-        self.assertEqual(self.notion.p, before)
+        self.assertEqual(value(self.notion.p, "状态"), "需处理")
+        self.assertEqual(value(self.notion.p, "最近运行 ID"), self.store.all()[-1]["id"])
+        self.assertEqual(value(self.notion.p, "执行 Agent"), "Codex")
         self.assertEqual(self.notion.p["properties"]["执行次数"]["number"], 2)
         self.assertIn("review 失败，请检查权限", self.notion.timeline_text())
 
@@ -1759,7 +1792,7 @@ print(json.dumps({"type": "result", "subtype": "success", "session_id": "claude-
         await self.worker().scan()
         self.assertNotIn("第二个请求", prompt_for(self.store.all()[0]))
 
-    async def test_auxiliary_project_move_holds_without_status_write(self):
+    async def test_auxiliary_project_move_holds_without_final_status_write(self):
         self.config.agents["Claude Code"]["command"] = "/usr/bin/true"
         await self.worker().scan()
         self.incoming("@claude review")
@@ -1768,8 +1801,9 @@ print(json.dumps({"type": "result", "subtype": "success", "session_id": "claude-
             await self.fake_runner(config, run, store)
             self.notion.p["properties"]["执行机器"]["select"]["name"] = "another-machine"
         await Worker(self.config, self.notion, self.store, moved).scan()
-        self.assertEqual(self.store.all()[-1]["phase"], "hold")
-        self.assertEqual(len(self.notion.writes), writes)
+        run = self.store.all()[-1]
+        self.assertEqual(run["phase"], "hold")
+        self.assertEqual(self.notion.writes[writes:], [("执行中", run["id"], "Claude Code 正在处理这个任务。")])
 
     async def test_foreign_run_never_resumes_or_reassigns(self):
         self.notion.update("page-1", status="草稿", run_id="foreign")

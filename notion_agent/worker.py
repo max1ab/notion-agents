@@ -17,6 +17,7 @@ from .images import ImageCache, ImageError, image_capability_error, image_label
 from .notion import assignee, assignee_property, value, project_key, text_of, NotionError
 from .progress import ProgressStream, PROGRESS_MESSAGE
 from .runners import child_environment, execute, json_events, process_alive, parse_events
+from .store import updates_issue_status
 
 log = logging.getLogger(__name__)
 
@@ -45,11 +46,11 @@ def format_timeline_time(iso_text):
 
 
 def timeline_stage_label(run, *, succeeded):
+    ok = succeeded and (not updates_issue_status(run) or run.get("target_status") == "待我验收")
     if automatic := run.get("automatic"):
         label = "自动" + automatic["kind"]
-        return label if succeeded else f"{label} · 需处理"
+        return label if ok else f"{label} · 需处理"
     if run.get("trigger"):
-        ok = succeeded and (not run.get("primary", True) or run.get("target_status") == "待我验收")
         return "续聊回复" if ok else "续聊回复 · 需处理"
     return "首轮交付" if run.get("target_status") == "待我验收" else "首轮回复 · 需处理"
 
@@ -130,7 +131,7 @@ def fingerprint(snapshot):
 def prompt_for(run, *, agy_enabled=False):
     task = run["snapshot"]
     progress = ""
-    if run.get("primary", True):
+    if updates_issue_status(run):
         example = {"type": PROGRESS_MESSAGE, "percent": 40, "remaining_minutes": 8, "stage": "正在补充集成测试"}
         progress = (
             "执行进度：开工后先报一次，再开始第一项耗时操作。阶段变化时，或继续工作约三分钟后有机会时，"
@@ -182,8 +183,8 @@ Notion issue：https://www.notion.so/{run['page_id'].replace('-', '')}
                    + text_of(run["trigger"]["rich_text"]) + "\n")
     elif run.get("trigger"):
         prompt += ("\n--- 评论续办 ---\n"
-                   + ("你是本 issue 的主 Agent，服务根据你的结果更新状态。\n" if run["primary"] else
-                      "你是附属 Agent，只完成本次评论要求并回复；服务不会用你的结果修改 issue 状态。\n")
+                   + ("你是本 issue 的主 Agent。\n" if run["primary"] else "你是被点名的 Agent，只完成本次评论要求并回复。\n")
+                   + ("服务根据你的结果更新状态。\n" if updates_issue_status(run) else "服务在本轮发布你的回复。\n")
                    + "原正文和历史回复是上下文，不要重新执行已完成的步骤。本次执行以最新用户评论为准。\n"
                    + "--- 相关历史（可能截断）---\n" + run.get("context", "")
                    + "\n--- 本次用户评论 ---\n" + text_of(run["trigger"].get("rich_text", [])) + "\n")
@@ -432,7 +433,7 @@ class Worker:
             workspace.validate(project, kind)
         except ValueError as e:
             return str(e)
-        last = self.store.latest_primary(page["id"])
+        last = self.store.latest_status_run(page["id"])
         if value(page, "最近运行 ID") and (not last or last["id"] != value(page, "最近运行 ID")):
             return "最近运行 ID 不属于本机已结束运行；先对账，不能自动重跑"
         history = self.store.history(page["id"])
@@ -626,7 +627,7 @@ class Worker:
         page = self.notion.page(run["page_id"])
         if page.get("archived") or page.get("in_trash"):
             raise NotionError("任务页已删除或移入回收站；本地结果已保留，恢复页面后自动补交")
-        if not run.get("primary", True):
+        if not updates_issue_status(run):
             if not self.route_matches(page, run):
                 run.update(phase="hold", error="附属 Agent 执行期间路由变化，请人工对账")
                 self.store.put(run)
@@ -754,7 +755,7 @@ class Worker:
             _, discussion_id = self.conversation_message(run, f"reply-{index}", chunk, discussion_id)
             run["discussion_id"] = discussion_id
             self.store.put(run)
-        if not run.get("primary", True):
+        if not updates_issue_status(run):
             if not self.route_matches(self.notion.page(run["page_id"]), run):
                 run.update(phase="hold", error="附属 Agent 交付期间路由变化，请人工对账")
                 self.store.put(run)
@@ -809,7 +810,7 @@ class Worker:
             _, discussion_id = self.conversation_message(run, "reply-notice", run["reply_notice"], discussion_id)
             run["discussion_id"] = discussion_id
             self.store.put(run)
-        if not run.get("primary", True):
+        if not updates_issue_status(run):
             if not self.route_matches(self.notion.page(run["page_id"]), run):
                 run.update(phase="hold", error="附属 Agent 交付期间路由变化，请人工对账")
                 self.store.put(run)
@@ -982,6 +983,7 @@ class Worker:
                 run["images"] = resolved_images
             run["execution_data_source_id"] = self.config.execution_data_source_id
             run["primary"] = primary
+            run["updates_issue_status"] = True
             if (background or resolved_images) and self.runner is execute and run["agent_settings"].get("live_steer", True):
                 run["live_steer"] = True
             if trigger:
@@ -998,18 +1000,18 @@ class Worker:
             self._release_in_flight_images(in_flight_hashes)
         (run_dir / "snapshot.json").write_text(json.dumps(run, ensure_ascii=False, indent=2))
         # Ambiguous claim response leaves a durable claimed record; recovery will reconcile, not launch.
-        if primary:
-            try:
-                self.notion.update(page["id"], status="执行中", run_id=run_id,
-                                   summary=f"{run['agent']} 正在处理这个任务。")
-            except NotionError:
-                # For an automatic claim, a matching remote receipt proves the write landed.
-                if not automatic or value(self.notion.page(page["id"]), "最近运行 ID") != run_id:
-                    run["prelaunch_failure"] = "更新 Notion 接单状态"
-                    self.store.put(run)
-                    raise
+        try:
+            self.notion.update(page["id"], status="执行中", run_id=run_id,
+                               summary=f"{run['agent']} 正在处理这个任务。")
+        except NotionError:
+            # For an automatic claim, a matching remote receipt proves the write landed.
+            if not automatic or value(self.notion.page(page["id"]), "最近运行 ID") != run_id:
+                run["prelaunch_failure"] = "更新 Notion 接单状态"
+                self.store.put(run)
+                raise
         check = self.notion.page(page["id"])
-        if (primary and (value(check, "最近运行 ID") != run_id or value(check, "状态") != "执行中")) or not self.route_matches(check, run):
+        if (value(check, "最近运行 ID") != run_id or value(check, "状态") != "执行中"
+                or not self.route_matches(check, run)):
             self.seal(run, "启动前路由或状态变化，未启动 Agent", prelaunch_failure="核对 Notion 路由与任务状态")
             self.try_deliver(run)
             return
@@ -1060,7 +1062,7 @@ class Worker:
     def flush_progress(self):
         current_time = datetime.now(timezone.utc).timestamp()
         for run, task in self.jobs.values():
-            if task.done() or run["phase"] != "running" or not run.get("primary", True):
+            if task.done() or run["phase"] != "running" or not updates_issue_status(run):
                 continue
             stream = self.progress_streams.get(run["id"])
             if stream is None:
@@ -1195,8 +1197,8 @@ class Worker:
         if (page.get("archived") or page.get("in_trash") or
                 not await asyncio.to_thread(self.route_matches, page, copy.deepcopy(run))):
             return
-        if run["primary"] and (value(page, "最近运行 ID") != run["id"] or
-                               value(page, "状态") not in ("执行中", run.get("target_status"))):
+        if updates_issue_status(run) and (value(page, "最近运行 ID") != run["id"] or
+                                          value(page, "状态") not in ("执行中", run.get("target_status"))):
             return
         known = {(item["comment"]["id"], item["agent"]): item for item in self.store.steers(page_id)}
         sent = self.store.sent_comment_ids(page_id)

@@ -34,6 +34,11 @@ def instance_lock(state_dir: Path):
         yield
 
 
+def updates_issue_status(run):
+    # Existing auxiliary runs never claimed the card's status or run ID.
+    return run.get("updates_issue_status", run.get("primary", True))
+
+
 class Store:
     def __init__(self, directory: Path):
         directory.mkdir(parents=True, exist_ok=True, mode=0o700)
@@ -121,8 +126,8 @@ class Store:
     def history(self, page_id):
         return [json.loads(row[0]) for row in self.db.execute("SELECT data FROM runs WHERE page_id=? ORDER BY rowid", (page_id,))]
 
-    def latest_primary(self, page_id):
-        return next((r for r in reversed(self.history(page_id)) if r.get("primary", True)), None)
+    def latest_status_run(self, page_id):
+        return next((run for run in reversed(self.history(page_id)) if updates_issue_status(run)), None)
 
     def timing_stats(self, page_id):
         measurements = []
