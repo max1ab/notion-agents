@@ -58,6 +58,16 @@ class Store:
             self.db.execute("INSERT OR IGNORE INTO stats_outbox (channel, key, page_id, run_id) "
                             "SELECT 'execution', id, page_id, id FROM runs WHERE phase != 'complete'")
         self.db.execute("CREATE TABLE IF NOT EXISTS claim_notice_outbox (run_id TEXT PRIMARY KEY, next_at TEXT NOT NULL)")
+        self.db.execute(
+            "CREATE TABLE IF NOT EXISTS image_cache_blobs ("
+            "sha256 TEXT PRIMARY KEY, media_type TEXT NOT NULL, ext TEXT NOT NULL, "
+            "size INTEGER NOT NULL, last_used_at TEXT NOT NULL)"
+        )
+        self.db.execute(
+            "CREATE TABLE IF NOT EXISTS image_cache_blocks ("
+            "block_id TEXT PRIMARY KEY, last_edited_time TEXT NOT NULL, "
+            "sha256 TEXT NOT NULL, updated_at TEXT NOT NULL)"
+        )
         self.db.commit()
 
     @property
@@ -196,3 +206,46 @@ class Store:
     def all(self, active=False):
         sql = "SELECT data FROM runs" + (" WHERE phase != 'complete'" if active else "") + " ORDER BY rowid"
         return [json.loads(row[0]) for row in self.db.execute(sql)]
+
+    def image_block_hit(self, block_id: str, last_edited_time: str):
+        row = self.db.execute(
+            "SELECT b.sha256, b.media_type, b.ext, b.size, b.last_used_at "
+            "FROM image_cache_blocks m JOIN image_cache_blobs b ON m.sha256 = b.sha256 "
+            "WHERE m.block_id=? AND m.last_edited_time=?",
+            (block_id, last_edited_time),
+        ).fetchone()
+        if not row:
+            return None
+        return dict(zip(("sha256", "media_type", "ext", "size", "last_used_at"), row))
+
+    def touch_image_blob(self, sha256: str, used_at: str):
+        with self.db:
+            self.db.execute("UPDATE image_cache_blobs SET last_used_at=? WHERE sha256=?", (used_at, sha256))
+
+    def record_image_cache(self, block_id: str, last_edited_time: str, sha256: str,
+                           media_type: str, ext: str, size: int, used_at: str):
+        with self.db:
+            self.db.execute(
+                "INSERT INTO image_cache_blobs VALUES (?,?,?,?,?) "
+                "ON CONFLICT(sha256) DO UPDATE SET media_type=excluded.media_type, "
+                "ext=excluded.ext, size=excluded.size, last_used_at=excluded.last_used_at",
+                (sha256, media_type, ext, size, used_at),
+            )
+            if block_id and last_edited_time:
+                self.db.execute(
+                    "INSERT INTO image_cache_blocks VALUES (?,?,?,?) "
+                    "ON CONFLICT(block_id) DO UPDATE SET last_edited_time=excluded.last_edited_time, "
+                    "sha256=excluded.sha256, updated_at=excluded.updated_at",
+                    (block_id, last_edited_time, sha256, used_at),
+                )
+
+    def all_image_blobs(self):
+        columns = ("sha256", "media_type", "ext", "size", "last_used_at")
+        return [dict(zip(columns, row)) for row in self.db.execute(
+            "SELECT sha256, media_type, ext, size, last_used_at FROM image_cache_blobs"
+        )]
+
+    def delete_image_blob(self, sha256: str):
+        with self.db:
+            self.db.execute("DELETE FROM image_cache_blocks WHERE sha256=?", (sha256,))
+            self.db.execute("DELETE FROM image_cache_blobs WHERE sha256=?", (sha256,))

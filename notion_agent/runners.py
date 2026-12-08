@@ -10,6 +10,7 @@ from pathlib import Path
 
 from . import agy
 from .config import agent_supported
+from .images import ImageError, image_capability_error
 from .live import LiveTurn
 
 
@@ -76,7 +77,7 @@ def live_command(agent, settings, run_dir, resume, disable_memory):
     if agent == "Claude Code":
         return [*argv, "--input-format", "stream-json", "--replay-user-messages"]
     if agent == "agy":
-        return [argv[0], "--settings", argv[argv.index("--settings") + 1], "acp", "--sandbox"]
+        return agy.acp_command(settings)
     args = argv[2:argv.index("--skip-git-repo-check")]
     if resume:
         args = args[:-2]
@@ -160,6 +161,9 @@ async def execute(config, run, store, *, register_turn=None):
     if not agent_supported(agent):
         raise ValueError("agy 仅在 macOS 启用")
     prompt = (run_dir / "prompt.txt").read_text()
+    images = run.get("images") or []
+    if images and not register_turn:
+        raise ImageError(image_capability_error(agent, settings, images) or f"{agent} 当前执行路径不支持图片输入")
     disable_memory = run.get("snapshot", {}).get("disable_memory", False)
     if register_turn and agent == "agy" and (instructions := task_instructions(run_dir)).strip():
         prompt = instructions + "\n\n--- 本次任务与评论 ---\n" + prompt
@@ -175,7 +179,7 @@ async def execute(config, run, store, *, register_turn=None):
         spawning = asyncio.create_task(asyncio.create_subprocess_exec(
             *argv, cwd=run["workspace"], env=child_environment(config, agent, settings),
             stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE if register_turn else stdout,
-            stderr=stderr, start_new_session=True, limit=16 * 1024 * 1024))
+            stderr=stderr, start_new_session=True, limit=64 * 1024 * 1024))
         cancelled_during_spawn = False
         async def drive():
             if not register_turn:
@@ -183,7 +187,7 @@ async def execute(config, run, store, *, register_turn=None):
                 return
             turn = LiveTurn(agent, proc, stdout)
             register_turn(turn)
-            await turn.run(prompt, run["workspace"], resume, settings)
+            await turn.run(prompt, run["workspace"], resume, settings, images=images)
             proc.stdin.close()
             if agent == "Claude Code":
                 try:

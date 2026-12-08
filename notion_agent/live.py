@@ -1,9 +1,13 @@
 from __future__ import annotations
 
 import asyncio
+import base64
 import json
+from pathlib import Path
 import re
 import uuid
+
+from .images import ImageError, image_label
 
 
 CLAUDE_RESULT_GRACE_SECONDS = 30
@@ -11,6 +15,72 @@ CLAUDE_RESULT_GRACE_SECONDS = 30
 
 def text_content(text):
     return [{"type": "text", "text": text}]
+
+
+def _read_image_bytes(image):
+    path = Path(image["path"])
+    if not path.is_file():
+        raise ImageError(f"{image_label(image)}缓存文件缺失：{path}")
+    return path.read_bytes()
+
+
+def codex_input(text, images=()):
+    items = [{"type": "text", "text": text}]
+    for image in images:
+        path = Path(image["path"])
+        if not path.is_file():
+            raise ImageError(f"{image_label(image)}缓存文件缺失：{path}")
+        items.append({"type": "localImage", "path": str(path)})
+    return items
+
+
+def claude_content(text, images=()):
+    if not images:
+        return text
+    blocks = [{"type": "text", "text": text}]
+    for image in images:
+        encoded = base64.b64encode(_read_image_bytes(image)).decode("ascii")
+        blocks.append({
+            "type": "image",
+            "source": {
+                "type": "base64",
+                "media_type": image["media_type"],
+                "data": encoded,
+            },
+        })
+    return blocks
+
+
+def acp_prompt(text, images=()):
+    blocks = [{"type": "text", "text": text}]
+    for image in images:
+        encoded = base64.b64encode(_read_image_bytes(image)).decode("ascii")
+        blocks.append({
+            "type": "image",
+            "data": encoded,
+            "mimeType": image["media_type"],
+        })
+    return blocks
+
+
+def _sanitize_for_log(message):
+    if message.get("type") != "user":
+        return message
+    inner = message.get("message")
+    if not isinstance(inner, dict) or not isinstance(inner.get("content"), list):
+        return message
+    changed = False
+    clean_blocks = []
+    for block in inner["content"]:
+        if (isinstance(block, dict) and block.get("type") == "image"
+                and isinstance(block.get("source"), dict) and "data" in block["source"]):
+            clean_blocks.append({**block, "source": {**block["source"], "data": "[base64 omitted]"}})
+            changed = True
+        else:
+            clean_blocks.append(block)
+    if not changed:
+        return message
+    return {**message, "message": {**inner, "content": clean_blocks}}
 
 
 class LiveTurn:
@@ -31,7 +101,7 @@ class LiveTurn:
         self.primary_done = False
 
     def log(self, message):
-        self.events.write(json.dumps(message, ensure_ascii=False) + "\n")
+        self.events.write(json.dumps(_sanitize_for_log(message), ensure_ascii=False) + "\n")
         self.events.flush()
 
     def send(self, message):
@@ -144,18 +214,18 @@ class LiveTurn:
             callback(status)
         self.handed_off.clear()
 
-    async def run(self, prompt, cwd, resume, settings):
+    async def run(self, prompt, cwd, resume, settings, *, images=()):
         try:
             if self.agent == "Codex":
-                await self.codex(prompt, cwd, resume)
+                await self.codex(prompt, cwd, resume, images=images)
             elif self.agent == "Claude Code":
-                await self.claude(prompt, resume)
+                await self.claude(prompt, resume, images=images)
             else:
-                await self.agy(prompt, cwd, resume, settings)
+                await self.agy(prompt, cwd, resume, settings, images=images)
         finally:
             self.close()
 
-    async def codex(self, prompt, cwd, resume):
+    async def codex(self, prompt, cwd, resume, *, images=()):
         await self.request("initialize", clientInfo={"name": "notion_agent_server", "version": "1"})
         self.rpc("initialized")
         params = {"cwd": cwd, "approvalPolicy": "never"}
@@ -169,7 +239,7 @@ class LiveTurn:
         self.session = thread
         self.log({"type": "thread.started", "thread_id": thread})
         start = self.identity()
-        self.rpc("turn/start", {"threadId": thread, "input": text_content(prompt)}, start)
+        self.rpc("turn/start", {"threadId": thread, "input": codex_input(prompt, images)}, start)
         while not self.primary_done or self.inflight:
             message = await self.read()
             method, params = message.get("method"), message.get("params", {})
@@ -210,9 +280,9 @@ class LiveTurn:
                 else:
                     self.resolve(request, "steered" if message.get("result", {}).get("turnId") == self.turn else "uncertain")
 
-    async def claude(self, prompt, resume):
+    async def claude(self, prompt, resume, *, images=()):
         self.initial = str(uuid.uuid4())
-        self.user(prompt, self.initial)
+        self.user(claude_content(prompt, images), self.initial)
         result_deadline = None
         while not self.primary_done or self.inflight:
             try:
@@ -246,9 +316,13 @@ class LiveTurn:
                     self.resolve(request, "steered" if first and self.initial in answered else
                                  "continued" if not first else "uncertain")
 
-    async def agy(self, prompt, cwd, resume, settings):
-        await self.request("initialize", protocolVersion=1, clientCapabilities={},
-                           clientInfo={"name": "notion-agent-server", "version": "1"})
+    async def agy(self, prompt, cwd, resume, settings, *, images=()):
+        init = await self.request("initialize", protocolVersion=1, clientCapabilities={},
+                                  clientInfo={"name": "notion-agent-server", "version": "1"})
+        if images:
+            caps = ((init or {}).get("agentCapabilities") or {}).get("promptCapabilities") or {}
+            if caps.get("image") is not True:
+                raise ImageError("agy ACP 未声明图片输入能力")
         params = {"cwd": cwd, "mcpServers": []}
         if resume:
             params["sessionId"] = resume
@@ -262,7 +336,7 @@ class LiveTurn:
         if model := settings.get("acp_model"):
             await self.request("session/set_model", sessionId=self.session, modelId=model)
         self.initial = self.identity()
-        self.rpc("session/prompt", {"sessionId": self.session, "prompt": text_content(prompt)}, self.initial)
+        self.rpc("session/prompt", {"sessionId": self.session, "prompt": acp_prompt(prompt, images)}, self.initial)
         self.active = True
         native_followup = False
         while True:

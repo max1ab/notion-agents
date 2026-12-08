@@ -1,4 +1,5 @@
 import asyncio
+import base64
 import io
 import json
 import tempfile
@@ -7,6 +8,7 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
 
+from notion_agent.images import ImageError
 from notion_agent.live import LiveTurn
 from notion_agent.progress import ProgressStream
 from notion_agent.runners import parse_events
@@ -68,9 +70,9 @@ class LiveTests(unittest.IsolatedAsyncioTestCase):
     async def sent(self):
         return await asyncio.wait_for(self.process.stdin.messages.get(), 2)
 
-    async def start(self, agent):
+    async def start(self, agent, *, images=()):
         live = LiveTurn(agent, self.process, self.events)
-        task = asyncio.create_task(live.run("initial prompt", "/project", None, {}))
+        task = asyncio.create_task(live.run("initial prompt", "/project", None, {}, images=images))
         self.addAsyncCleanup(self.finish, task)
         return live, task
 
@@ -226,3 +228,93 @@ class LiveTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_agy_failed_native_followup_preserves_first_steer_receipt(self):
         await self.assert_agy_native_followup(failed=True)
+
+    async def test_codex_sends_local_image_items_in_order(self):
+        with tempfile.TemporaryDirectory() as directory:
+            img1 = Path(directory) / "a.png"
+            img2 = Path(directory) / "b.jpg"
+            img1.write_bytes(b"\x89PNG\r\n\x1a\n1234567890")
+            img2.write_bytes(b"\xff\xd8\xff\xe01234567890")
+            images = [
+                {"index": 1, "source": "body", "block_id": "b1", "path": str(img1), "media_type": "image/png"},
+                {"index": 2, "source": "parent", "block_id": "b2", "path": str(img2), "media_type": "image/jpeg"},
+            ]
+            _, task = await self.start("Codex", images=images)
+            self.feed(id=(await self.sent())["id"], result={})
+            self.assertEqual((await self.sent())["method"], "initialized")
+            self.feed(id=(await self.sent())["id"], result={"thread": {"id": "thread-img"}})
+            turn_start = await self.sent()
+            self.assertEqual(turn_start["method"], "turn/start")
+            self.assertEqual(
+                turn_start["params"]["input"],
+                [
+                    {"type": "text", "text": "initial prompt"},
+                    {"type": "localImage", "path": str(img1)},
+                    {"type": "localImage", "path": str(img2)},
+                ],
+            )
+            self.feed(id=turn_start["id"], result={"turn": {"id": "turn-1"}})
+            self.feed(method="turn/completed", params={"threadId": "thread-img", "turn": {"id": "turn-1", "status": "completed"}})
+            await asyncio.wait_for(task, 2)
+
+    async def test_claude_sends_streaming_image_blocks_and_redacts_replay_log(self):
+        with tempfile.TemporaryDirectory() as directory:
+            raw = b"\x89PNG\r\n\x1a\nclaude-image-bytes"
+            img = Path(directory) / "shot.png"
+            img.write_bytes(raw)
+            images = [{"index": 1, "source": "body", "block_id": "b1", "path": str(img), "media_type": "image/png"}]
+            _, task = await self.start("Claude Code", images=images)
+            initial = await self.sent()
+            expected_b64 = base64.b64encode(raw).decode("ascii")
+            self.assertEqual(
+                initial["message"]["content"],
+                [
+                    {"type": "text", "text": "initial prompt"},
+                    {"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": expected_b64}},
+                ],
+            )
+            self.feed(type="system", subtype="init", session_id="claude-img")
+            self.feed(type="user", isReplay=True, uuid=initial["uuid"], session_id="claude-img",
+                      message={"role": "user", "content": initial["message"]["content"]})
+            self.feed(type="result", subtype="success", session_id="claude-img", result="CODE-42",
+                      user_message_uuid=initial["uuid"])
+            await asyncio.wait_for(task, 2)
+            logged = self.events.getvalue()
+            self.assertNotIn(expected_b64, logged)
+            self.assertIn("[base64 omitted]", logged)
+
+    async def test_agy_acp_sends_image_blocks_and_rejects_missing_capability(self):
+        with tempfile.TemporaryDirectory() as directory:
+            raw = b"\x89PNG\r\n\x1a\nagy-image-bytes"
+            img = Path(directory) / "shot.png"
+            img.write_bytes(raw)
+            images = [{"index": 1, "source": "body", "block_id": "b1", "path": str(img), "media_type": "image/png"}]
+
+            # Capability declared -> sends ACP image block
+            _, task = await self.start("agy", images=images)
+            init_req = await self.sent()
+            self.feed(id=init_req["id"], result={"protocolVersion": 1, "agentCapabilities": {"promptCapabilities": {"image": True}}})
+            sess_req = await self.sent()
+            self.feed(id=sess_req["id"], result={"sessionId": "agy-img"})
+            prompt_req = await self.sent()
+            self.assertEqual(prompt_req["method"], "session/prompt")
+            self.assertEqual(
+                prompt_req["params"]["prompt"],
+                [
+                    {"type": "text", "text": "initial prompt"},
+                    {"type": "image", "data": base64.b64encode(raw).decode("ascii"), "mimeType": "image/png"},
+                ],
+            )
+            self.feed(method="session/update", params={"sessionId": "agy-img", "update": {
+                "sessionUpdate": "agent_message_chunk", "content": {"text": "CODE-99"}}})
+            self.feed(id=prompt_req["id"], result={"stopReason": "end_turn"})
+            await asyncio.wait_for(task, 2)
+
+            # Capability missing -> raises ImageError before session/new
+            self.process = SimpleNamespace(stdin=Pipe(), stdout=asyncio.StreamReader(), returncode=None)
+            self.events = io.StringIO()
+            _, task2 = await self.start("agy", images=images)
+            init_req2 = await self.sent()
+            self.feed(id=init_req2["id"], result={"protocolVersion": 1, "agentCapabilities": {"promptCapabilities": {"image": False}}})
+            with self.assertRaisesRegex(ImageError, "未声明图片输入能力"):
+                await asyncio.wait_for(task2, 2)

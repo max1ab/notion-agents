@@ -1,9 +1,10 @@
 from __future__ import annotations
 
 import json
+import subprocess
 
 
-def command(settings, session_id):
+def cli_settings_json(settings):
     cli_settings = {
         "enableTerminalSandbox": True,
         "allowNonWorkspaceAccess": False,
@@ -12,9 +13,66 @@ def command(settings, session_id):
     }
     if "permissions" in settings:
         cli_settings["permissions"] = settings["permissions"]
+    return json.dumps(cli_settings, ensure_ascii=False)
+
+
+def acp_command(settings):
+    return [settings["command"], "--settings", cli_settings_json(settings), "acp", "--sandbox"]
+
+
+def acp_supports_images(settings, env=None, *, timeout=10):
+    """Probe local agy ACP initialize capabilities without starting a session."""
+    try:
+        proc = subprocess.Popen(
+            acp_command(settings),
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            env=env,
+        )
+    except OSError as error:
+        return False, f"无法启动 agy ACP 探测能力（{error}）"
+    try:
+        request = {
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "initialize",
+            "params": {
+                "protocolVersion": 1,
+                "clientCapabilities": {},
+                "clientInfo": {"name": "notion-agent-server", "version": "1"},
+            },
+        }
+        payload = json.dumps(request, ensure_ascii=False).encode() + b"\n"
+        out, _ = proc.communicate(payload, timeout=timeout)
+    except subprocess.TimeoutExpired:
+        proc.kill()
+        proc.wait()
+        return False, "agy ACP 能力探测超时"
+    except OSError as error:
+        proc.kill()
+        proc.wait()
+        return False, f"agy ACP 能力探测失败（{error}）"
+    for line in out.splitlines():
+        try:
+            message = json.loads(line)
+        except ValueError:
+            continue
+        if isinstance(message, dict) and message.get("id") == 1:
+            if "error" in message:
+                detail = (message.get("error") or {}).get("message") or "初始化失败"
+                return False, f"agy ACP 初始化失败（{detail}）"
+            caps = ((message.get("result") or {}).get("agentCapabilities") or {}).get("promptCapabilities") or {}
+            if caps.get("image") is True:
+                return True, ""
+            return False, "本机 agy ACP 未声明图片输入能力"
+    return False, "本机 agy ACP 未返回初始化能力声明"
+
+
+def command(settings, session_id):
     resume = ["--conversation", session_id] if session_id else []
     return [settings["command"], "--mode", "auto", "--sandbox",
-            "--settings", json.dumps(cli_settings, ensure_ascii=False),
+            "--settings", cli_settings_json(settings),
             "--input-format", "stream-json", "--output-format", "stream-json", *resume]
 
 

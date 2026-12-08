@@ -11,11 +11,12 @@ import uuid
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
-from . import workspace
+from . import agy, workspace
 from .config import AGENT_NAMES, agent_supported, load
+from .images import ImageCache, ImageError, image_capability_error, image_label
 from .notion import assignee, assignee_property, value, project_key, text_of, NotionError
 from .progress import ProgressStream, PROGRESS_MESSAGE
-from .runners import execute, json_events, process_alive, parse_events
+from .runners import child_environment, execute, json_events, process_alive, parse_events
 
 log = logging.getLogger(__name__)
 
@@ -163,6 +164,13 @@ Notion issue：https://www.notion.so/{run['page_id'].replace('-', '')}
     if parent := task.get("parent"):
         prompt += (f"\n--- 直接父卡（供理解本卡任务）---\n{parent['title']}\n"
                    f"{parent['url']}\n{parent['body']}\n")
+    if images := run.get("images"):
+        lines = ["\n--- 附带图片（按顺序对应正文与直接父卡中的 [图片 N] 标记）---"]
+        for item in images:
+            source = "直接父卡" if item.get("source") == "parent" else "任务正文"
+            caption = f" | 图注: {item['caption']}" if item.get("caption") else ""
+            lines.append(f"{item['index']}. [{source}] 块ID: {item['block_id']}{caption}")
+        prompt += "\n".join(lines) + "\n"
     if task.get("delegation_allowed"):
         aliases = "@codex、@claude 或 @agy" if agy_enabled else "@codex 或 @claude"
         prompt += ("\n本卡允许 Agent 转派。如有明确的交办，在可见回复的最后单独写一行 "
@@ -244,6 +252,89 @@ class Worker:
         self.turns = {}
         self.progress_streams = {}
         self.claim_notice_task = None
+        self.image_cache = ImageCache(config.state_dir / "image-cache", store)
+        self._in_flight_images = {}
+        self._agy_image_cap_cache = {}
+
+    def read_body_and_images(self, page_id, *, start_index=1, source="body"):
+        reader = getattr(self.notion, "body_with_images", None)
+        if reader is not None:
+            return reader(page_id, start_index=start_index, source=source)
+        return self.notion.body(page_id), []
+
+    def agy_acp_supports_images(self, settings):
+        binary = settings.get("command", "")
+        try:
+            mtime = os.stat(binary).st_mtime_ns
+        except OSError:
+            mtime = None
+        key = (binary, mtime, json.dumps(settings.get("permissions", {}), sort_keys=True))
+        if key not in self._agy_image_cap_cache:
+            env = child_environment(self.config, "agy", settings)
+            self._agy_image_cap_cache[key] = agy.acp_supports_images(settings, env=env)
+        return self._agy_image_cap_cache[key]
+
+    def check_image_capability(self, agent, images):
+        if not images:
+            return ""
+        settings = self.config.agents.get(agent) or {}
+        if error := image_capability_error(agent, settings, images):
+            return error
+        if agent == "agy" and self.runner is execute:
+            ok, reason = self.agy_acp_supports_images(settings)
+            if not ok:
+                head = image_label(images[0])
+                count = f"等 {len(images)} 张图片" if len(images) > 1 else ""
+                return f"{head}{count}无法交给 agy：{reason}"
+        return ""
+
+    def active_image_hashes(self):
+        hashes = set(self._in_flight_images)
+        def collect(run):
+            for item in run.get("images") or ():
+                if sha := item.get("sha256"):
+                    hashes.add(sha)
+        for run, _ in self.jobs.values():
+            collect(run)
+        for run in self.store.all(active=True):
+            if run.get("phase") in ("claimed", "spawning", "running") or process_alive(run):
+                collect(run)
+        return hashes
+
+    def maybe_prune_image_cache(self, *, now=None):
+        try:
+            self.image_cache.maybe_prune(
+                retention_days=self.config.image_cache_days,
+                protected_hashes=self.active_image_hashes(),
+                now=now,
+            )
+        except Exception as error:
+            log.warning("图片缓存清理失败，稍后重试：%s: %s", type(error).__name__, error)
+
+    def resolve_images(self, raw_images, *, now=None):
+        download = getattr(self.notion, "download_image", None)
+        if download is None:
+            raise ImageError(f"{image_label(raw_images[0])}下载失败：当前 Notion 客户端不支持下载图片")
+        refresh = getattr(self.notion, "image_block_url", None)
+        resolved = []
+        try:
+            for item in raw_images:
+                entry = self.image_cache.resolve(item, download=download, refresh_url=refresh, now=now)
+                sha = entry["sha256"]
+                self._in_flight_images[sha] = self._in_flight_images.get(sha, 0) + 1
+                resolved.append(entry)
+        except Exception:
+            self._release_in_flight_images(item["sha256"] for item in resolved)
+            raise
+        return resolved
+
+    def _release_in_flight_images(self, hashes):
+        for sha in hashes:
+            count = self._in_flight_images.get(sha, 0)
+            if count <= 1:
+                self._in_flight_images.pop(sha, None)
+            else:
+                self._in_flight_images[sha] = count - 1
 
     def effective_page(self, page):
         """Overlay the three inheritable fields on a copy of the child."""
@@ -772,15 +863,23 @@ class Worker:
             decline(reason)
             return
         try:
-            body = self.notion.body(page["id"])
-            parent_body = self.notion.body(page["direct_parent"]["id"]) if "direct_parent" in page else None
+            body, body_images = self.read_body_and_images(page["id"], start_index=1, source="body")
+            parent_body, parent_images = (
+                self.read_body_and_images(page["direct_parent"]["id"], start_index=len(body_images) + 1, source="parent")
+                if "direct_parent" in page else (None, [])
+            )
         except ValueError as error:
             decline(str(error))
             return
+        raw_images = [*body_images, *parent_images]
         if not body.strip() and not trigger:
             self.reject(page, "任务正文不能为空")
             return
         snapshot = task_snapshot(page, body)
+        target_agent = agent or snapshot["agent"]
+        if image_error := self.check_image_capability(target_agent, raw_images):
+            decline(image_error)
+            return
         history = self.store.history(page["id"])
         owner = history[0]["agent"] if history else (agent or snapshot["agent"])
         primary = not trigger or agent == owner
@@ -847,34 +946,56 @@ class Worker:
             return
         if background and self.project_busy(page, Path(prepared["workspace"])):
             return
-        started_at = now()
-        initial_comments = {}
+        resolved_images = []
+        in_flight_hashes = []
         try:
-            initial_comments["initial_comment_ids"] = [comment["id"] for comment in self.notion.list_comments(page["id"])]
-        except NotionError as error:
-            log.warning("启动前无法建立评论基线：%s", error)
-        run_dir.mkdir(parents=True, mode=0o700)
-        run = {"id": run_id, "page_id": page["id"], "phase": "claimed", "snapshot": snapshot,
-               "snapshot_hash": fingerprint(snapshot), "machine": self.config.machine_id,
-               "agent": agent or snapshot["agent"], "agent_settings": self.config.agents[agent or snapshot["agent"]],
-               "project_settings": project,
-               "run_dir": str(run_dir), "started_at": started_at, "delivery_format": "page_timeline",
-               "workspace_guide": {"page_id": self.config.agent_guide_page_id, "content": guide},
-               **prepared, **initial_comments}
-        run["execution_data_source_id"] = self.config.execution_data_source_id
-        run["primary"] = primary
-        if background and self.runner is execute and run["agent_settings"].get("live_steer", True):
-            run["live_steer"] = True
-        if trigger:
-            run.update(trigger=trigger, agent=agent, agent_settings=self.config.agents[agent],
-                       route_agent=snapshot["agent"], discussion_id=trigger.get("discussion_id"),
-                       resume_session_id=previous_session)
-        if trigger and not automatic:
-            run["context"] = ("\n\n".join(f"{r['agent']}：{readable_answer(r.get('answer', ''))}" for r in history)[-48000:]
-                       + "\n\n可见评论：\n" + "\n".join(text_of(c.get("rich_text", [])) for c in comments)[-24000:])
-        if automatic:
-            run["automatic"] = automatic
-        self.store.put(run)
+            if raw_images:
+                try:
+                    resolved_images = self.resolve_images(raw_images)
+                    in_flight_hashes = [item["sha256"] for item in resolved_images]
+                except ValueError as error:
+                    decline(str(error))
+                    return
+            if resolved_images:
+                keep_keys = ("index", "block_id", "last_edited_time", "caption", "sha256", "media_type")
+                body_meta = [{k: item[k] for k in keep_keys} for item in resolved_images if item["source"] == "body"]
+                parent_meta = [{k: item[k] for k in keep_keys} for item in resolved_images if item["source"] == "parent"]
+                if body_meta:
+                    snapshot["images"] = body_meta
+                if parent_meta and "parent" in snapshot:
+                    snapshot["parent"] = {**snapshot["parent"], "images": parent_meta}
+            started_at = now()
+            initial_comments = {}
+            try:
+                initial_comments["initial_comment_ids"] = [comment["id"] for comment in self.notion.list_comments(page["id"])]
+            except NotionError as error:
+                log.warning("启动前无法建立评论基线：%s", error)
+            run_dir.mkdir(parents=True, mode=0o700)
+            run = {"id": run_id, "page_id": page["id"], "phase": "claimed", "snapshot": snapshot,
+                   "snapshot_hash": fingerprint(snapshot), "machine": self.config.machine_id,
+                   "agent": agent or snapshot["agent"], "agent_settings": self.config.agents[agent or snapshot["agent"]],
+                   "project_settings": project,
+                   "run_dir": str(run_dir), "started_at": started_at, "delivery_format": "page_timeline",
+                   "workspace_guide": {"page_id": self.config.agent_guide_page_id, "content": guide},
+                   **prepared, **initial_comments}
+            if resolved_images:
+                run["images"] = resolved_images
+            run["execution_data_source_id"] = self.config.execution_data_source_id
+            run["primary"] = primary
+            if (background or resolved_images) and self.runner is execute and run["agent_settings"].get("live_steer", True):
+                run["live_steer"] = True
+            if trigger:
+                run.update(trigger=trigger, agent=agent, agent_settings=self.config.agents[agent],
+                           route_agent=snapshot["agent"], discussion_id=trigger.get("discussion_id"),
+                           resume_session_id=previous_session)
+            if trigger and not automatic:
+                run["context"] = ("\n\n".join(f"{r['agent']}：{readable_answer(r.get('answer', ''))}" for r in history)[-48000:]
+                           + "\n\n可见评论：\n" + "\n".join(text_of(c.get("rich_text", [])) for c in comments)[-24000:])
+            if automatic:
+                run["automatic"] = automatic
+            self.store.put(run)
+        finally:
+            self._release_in_flight_images(in_flight_hashes)
         (run_dir / "snapshot.json").write_text(json.dumps(run, ensure_ascii=False, indent=2))
         # Ambiguous claim response leaves a durable claimed record; recovery will reconcile, not launch.
         if primary:
@@ -969,6 +1090,7 @@ class Worker:
             self.recover()
             self.flush_stats()
             self.schedule_claim_notices()
+            self.maybe_prune_image_cache()
             if guarded := [run["id"] for run in self.store.all(active=True) if self.guards_machine(run)]:
                 log.warning("运行 %s 的进程可能仍在执行，本轮不接新任务", ", ".join(guarded))
                 return []
@@ -990,10 +1112,16 @@ class Worker:
                 reason = self.candidate(page)
                 if not reason:
                     try:
+                        body, body_images = self.read_body_and_images(page["id"], start_index=1, source="body")
+                        parent_images = []
                         if dry_run and "direct_parent" in page:
-                            self.notion.body(page["direct_parent"]["id"])
-                        if not self.notion.body(page["id"]).strip():
+                            _, parent_images = self.read_body_and_images(
+                                page["direct_parent"]["id"], start_index=len(body_images) + 1, source="parent"
+                            )
+                        if not body.strip():
                             reason = "任务正文不能为空"
+                        elif image_error := self.check_image_capability(assignee(page), [*body_images, *parent_images]):
+                            reason = image_error
                     except ValueError as error:
                         reason = str(error)
             except Exception as error:

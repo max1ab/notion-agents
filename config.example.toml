@@ -8,6 +8,8 @@ agent_guide_page_id = ""
 # 可选：执行记录表的数据源 ID，每次派单或评论续聊记录一行。
 execution_data_source_id = ""
 state_dir = ".state"
+# 图片缓存保留天数（从最后一次使用起算），默认 30 天。
+image_cache_days = 30
 poll_seconds = 30
 timeout_seconds = 3600
 # 每台机器最多同时运行多少个互不重叠的项目目录；1 为串行。

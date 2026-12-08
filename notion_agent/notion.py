@@ -11,6 +11,13 @@ import urllib.error
 import urllib.parse
 import urllib.request
 
+from .images import (
+    ImageDownloadError,
+    ImageError,
+    MAX_IMAGE_BYTES,
+    format_image_placeholder,
+    image_label,
+)
 from .markdown import TIMELINE_SECTION_TITLE, heading_block, timeline_entry_block
 
 
@@ -84,6 +91,68 @@ def project_key(page):
             return ""
         return links[0]["id"]
     return value(page, "项目")
+
+
+def _read_body(notion, page_id, *, allow_images=False, start_index=1, source="body"):
+    supported = {"paragraph", "heading_1", "heading_2", "heading_3", "heading_4", "bulleted_list_item", "numbered_list_item",
+                 "to_do", "toggle", "quote", "callout", "code", "table_row", "table", "column", "column_list", "divider", "bookmark", "link_preview", "link_to_page"}
+    budget = [2000]
+    images = []
+    def walk(block_id, depth=0):
+        if depth > 12:
+            raise ValueError("正文嵌套超过 12 层")
+        lines = []
+        for block in notion.children(block_id):
+            budget[0] -= 1
+            if budget[0] < 0:
+                raise ValueError("正文超过 2000 块")
+            kind = block["type"]
+            data = block.get(kind, {})
+            text = text_of(data.get("rich_text", []))
+            if depth == 0 and notion.is_timeline_section(block):
+                continue
+            if kind == "toggle" and text.startswith("Agent result · "):
+                continue
+            if kind == "image" and allow_images:
+                index = start_index + len(images)
+                caption = text_of(data.get("caption", [])).strip()
+                image_type = data.get("type") or "未知"
+                item = {
+                    "index": index,
+                    "source": source,
+                    "block_id": block["id"],
+                    "last_edited_time": block.get("last_edited_time") or "",
+                    "caption": caption,
+                    "image_type": image_type,
+                }
+                if image_type != "file":
+                    raise ImageError(f"{image_label(item)}不是直接上传到 Notion 的图片（类型：{image_type}）；首版仅支持直接上传的 PNG/JPEG")
+                file_info = data.get("file") or {}
+                url = file_info.get("url") or ""
+                if not url:
+                    raise ImageError(f"{image_label(item)}缺少下载地址")
+                item["url"] = url
+                item["expiry_time"] = file_info.get("expiry_time") or ""
+                images.append(item)
+                lines.append("  " * depth + format_image_placeholder(index, block["id"], caption))
+                if block.get("has_children"):
+                    lines.extend(walk(block["id"], depth + 1))
+                continue
+            if kind not in supported:
+                raise ValueError(f"正文含暂不支持的 {kind}；请改为文字或明确的链接")
+            if kind == "table_row":
+                text = " | ".join(text_of(cell) for cell in data.get("cells", []))
+            if kind in ("bookmark", "link_preview"):
+                text = data.get("url", "")
+            if kind == "link_to_page":
+                text = "https://www.notion.so/" + data.get(data.get("type", ""), "")
+            # Preserve explicit hyperlinks in task input; do not download them here.
+            links = [r.get("href") or r.get("text", {}).get("link", {}).get("url") for r in data.get("rich_text", []) if r.get("href") or r.get("text", {}).get("link")]
+            lines.append("  " * depth + text + (" " + " ".join(links) if links else ""))
+            if block.get("has_children"):
+                lines.extend(walk(block["id"], depth + 1))
+        return lines
+    return "\n".join(walk(page_id)).strip(), images
 
 
 class Notion:
@@ -236,6 +305,54 @@ class Notion:
     def page(self, page_id):
         return self.request("GET", "pages/" + page_id)
 
+    def block(self, block_id):
+        return self.request("GET", "blocks/" + block_id)
+
+    def image_block_url(self, block_id):
+        blk = self.block(block_id)
+        if blk.get("type") != "image":
+            raise ImageError(f"图片（块 {block_id}）类型已变更，不再是 image 块")
+        data = blk.get("image") or {}
+        image_type = data.get("type") or "未知"
+        if image_type != "file":
+            raise ImageError(f"图片（块 {block_id}）不是直接上传到 Notion 的图片（类型：{image_type}）；首版仅支持直接上传的 PNG/JPEG")
+        url = (data.get("file") or {}).get("url") or ""
+        if not url:
+            raise ImageError(f"图片（块 {block_id}）缺少下载地址")
+        return url, blk.get("last_edited_time") or ""
+
+    def download_image(self, url, *, max_bytes=MAX_IMAGE_BYTES):
+        parsed = urllib.parse.urlsplit(url)
+        if parsed.scheme.lower() not in ("https", "http"):
+            raise ImageDownloadError(f"不支持的下载地址协议：{parsed.scheme or '空'}")
+        for attempt in range(3):
+            req = urllib.request.Request(url, headers={"User-Agent": "notion-agent-server/0.1"}, method="GET")
+            try:
+                with urllib.request.urlopen(req, timeout=30) as response:
+                    chunks = []
+                    total = 0
+                    while part := response.read(65536):
+                        total += len(part)
+                        if total > max_bytes:
+                            raise ImageDownloadError(f"图片体积超过上限（{max_bytes // (1024 * 1024)} MiB）")
+                        chunks.append(part)
+                    return b"".join(chunks)
+            except ImageDownloadError:
+                raise
+            except urllib.error.HTTPError as error:
+                status = error.code
+                error.close()
+                if status >= 500 and attempt < 2:
+                    time.sleep(0.5 * (attempt + 1))
+                    continue
+                raise ImageDownloadError(f"HTTP {status}", status=status) from None
+            except (urllib.error.URLError, TimeoutError, OSError) as error:
+                if attempt < 2:
+                    time.sleep(0.5 * (attempt + 1))
+                    continue
+                raise ImageDownloadError(f"网络错误或超时（{type(error).__name__}）") from None
+        raise ImageDownloadError("下载重试次数耗尽")
+
     def update_timings(self, page_id, stats):
         if getattr(self, "timing_enabled", False) and stats:
             self.request("PATCH", "pages/" + page_id, {"properties": {
@@ -346,39 +463,10 @@ class Notion:
             cursor = result["next_cursor"]
 
     def body(self, page_id):
-        supported = {"paragraph", "heading_1", "heading_2", "heading_3", "heading_4", "bulleted_list_item", "numbered_list_item",
-                     "to_do", "toggle", "quote", "callout", "code", "table_row", "table", "column", "column_list", "divider", "bookmark", "link_preview", "link_to_page"}
-        budget = [2000]
-        def walk(block_id, depth=0):
-            if depth > 12:
-                raise ValueError("正文嵌套超过 12 层")
-            lines = []
-            for block in self.children(block_id):
-                budget[0] -= 1
-                if budget[0] < 0:
-                    raise ValueError("正文超过 2000 块")
-                kind = block["type"]
-                data = block.get(kind, {})
-                text = text_of(data.get("rich_text", []))
-                if depth == 0 and self.is_timeline_section(block):
-                    continue
-                if kind == "toggle" and text.startswith("Agent result · "):
-                    continue
-                if kind not in supported:
-                    raise ValueError(f"正文含暂不支持的 {kind}；请改为文字或明确的链接")
-                if kind == "table_row":
-                    text = " | ".join(text_of(cell) for cell in data.get("cells", []))
-                if kind in ("bookmark", "link_preview"):
-                    text = data.get("url", "")
-                if kind == "link_to_page":
-                    text = "https://www.notion.so/" + data.get(data.get("type", ""), "")
-                # Preserve explicit hyperlinks in task input; do not download them here.
-                links = [r.get("href") or r.get("text", {}).get("link", {}).get("url") for r in data.get("rich_text", []) if r.get("href") or r.get("text", {}).get("link")]
-                lines.append("  " * depth + text + (" " + " ".join(links) if links else ""))
-                if block.get("has_children"):
-                    lines.extend(walk(block["id"], depth + 1))
-            return lines
-        return "\n".join(walk(page_id)).strip()
+        return _read_body(self, page_id, allow_images=False)[0]
+
+    def body_with_images(self, page_id, *, start_index=1, source="body"):
+        return _read_body(self, page_id, allow_images=True, start_index=start_index, source=source)
 
     def append_blocks(self, parent_id, blocks, *, resume=False):
         existing = list(self.children(parent_id)) if resume else []
