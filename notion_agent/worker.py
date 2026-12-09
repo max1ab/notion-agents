@@ -15,7 +15,17 @@ from . import agy, workspace
 from .config import AGENT_NAMES, agent_supported, load
 from .images import ImageCache, ImageError, image_capability_error, image_label
 from .notion import assignee, assignee_property, value, project_key, text_of, NotionError
-from .progress import ProgressStream, PROGRESS_MESSAGE
+from .progress import (
+    ProgressStream,
+    PROGRESS_MESSAGE,
+    elapsed_seconds,
+    format_claim_retry_summary,
+    format_claim_summary,
+    format_delivery_retry_summary,
+    format_final_summary,
+    format_running_progress_summary,
+    parse_iso,
+)
 from .runners import child_environment, execute, json_events, process_alive, parse_events
 from .store import run_triggers, updates_issue_status
 
@@ -589,6 +599,111 @@ class Worker:
             except Exception as error:
                 log.error("运行 %s 恢复失败，只暂停该任务：%s: %s", run["id"], type(error).__name__, error)
 
+    def record_global_scan_failure(self, detail, error):
+        if getattr(error, "_recorded_global_scan_failure", False):
+            return
+        failed_at = now()
+        self.store.record_network_retry(
+            "global", "scan", "全局扫描", f"{type(error).__name__}: {error}", failed_at,
+            data={"active": True, "detail": detail, "recovered_at": None},
+            reset_if_inactive=True,
+        )
+        try:
+            setattr(error, "_recorded_global_scan_failure", True)
+        except AttributeError:
+            pass
+
+    def clear_global_scan_failure(self):
+        self.store.recover_network_retry("global", "scan", now())
+
+    def record_card_claim_retry(self, page, error, *, detail, source, known_pending, trigger_created_at=None):
+        if getattr(error, "_recorded_card_claim_retry", False):
+            return
+        page_id = page["id"]
+        if any(r["phase"] != "complete" for r in self.store.history(page_id)):
+            return
+        failed_at = now()
+        retry = self.store.record_network_retry(
+            "card", page_id, "等待接单", f"{type(error).__name__}: {error}", failed_at,
+            data={"active": True, "detail": detail, "source": source, "known_pending": bool(known_pending),
+                  "trigger_created_at": trigger_created_at},
+        )
+        try:
+            setattr(error, "_recorded_card_claim_retry", True)
+        except AttributeError:
+            pass
+        if retry["data"].get("known_pending"):
+            self.sync_claim_retry_summary(page_id, retry, failed_at)
+
+    def sync_claim_retry_summary(self, page_id, retry, current_time=None):
+        if not retry or not retry["data"].get("known_pending"):
+            return
+        if any(r["phase"] != "complete" for r in self.store.history(page_id)):
+            return
+        since = retry["data"].get("trigger_created_at") or retry["first_failed_at"]
+        wait_seconds = elapsed_seconds(since, current_time or now())
+        summary = format_claim_retry_summary(retry["attempts"], wait_seconds)
+        if not summary or summary == retry["data"].get("last_summary"):
+            return
+        try:
+            current = self.effective_page(self.notion.page(page_id))
+            if current.get("archived") or current.get("in_trash") or self.foreign_child_project(current):
+                return
+            project = current.get("properties", {}).get("项目", {})
+            if project.get("type") == "relation":
+                if not any(link["id"] in self.config.projects for link in project.get("relation", [])):
+                    return
+            elif value(current, "执行机器") != self.config.machine_id:
+                return
+            if value(current, "状态") == "执行中":
+                return
+            latest_local = self.store.latest_status_run(page_id)
+            remote_id = value(current, "最近运行 ID")
+            if remote_id and (not latest_local or latest_local["id"] != remote_id):
+                return
+            if value(current, "运行摘要") != summary:
+                self.notion.update(page_id, summary=summary)
+            self.store.update_network_retry_data("card", page_id, last_summary=summary)
+        except (NotionError, ValueError) as error:
+            log.warning("接单重试摘要待重试：%s", error)
+
+    def consume_card_claim_retry(self, page_id, *, trigger=None, automatic=None):
+        record = self.store.get_network_retry("card", page_id)
+        if not record or automatic:
+            return None
+        if record["data"].get("known_pending"):
+            return record
+        if trigger and trigger.get("created_time"):
+            created_dt = parse_iso(trigger["created_time"])
+            failed_dt = parse_iso(record["last_failed_at"])
+            if created_dt is not None and failed_dt is not None and created_dt <= failed_dt:
+                return record
+        return None
+
+    def sync_delivery_retry_summary(self, run, current_time=None):
+        if run.get("phase") != "delivering" or not updates_issue_status(run):
+            return
+        latest = self.store.latest_status_run(run["page_id"])
+        stored = self.store.get(run["id"])
+        if not latest or latest["id"] != run["id"] or not stored or stored.get("phase") != "delivering":
+            return
+        summary = format_delivery_retry_summary(run, current_time or now())
+        if not summary or summary == run.get("last_retry_summary"):
+            return
+        try:
+            page = self.notion.page(run["page_id"])
+            if (page.get("archived") or page.get("in_trash")
+                    or value(page, "最近运行 ID") != run["id"]
+                    or value(page, "状态") != "执行中"
+                    or not self.route_matches(page, run)):
+                return
+            if value(page, "运行摘要") != summary:
+                self.notion.update(run["page_id"], summary=summary)
+            run["last_retry_summary"] = summary
+            self.store.put(run)
+        except NotionError as error:
+            log.warning("回写重试摘要待重试：%s", error)
+
     def try_deliver(self, run):
         """The sealed result is already local; delivery failures stay with this issue."""
         if process_alive(run):
@@ -597,15 +712,28 @@ class Worker:
         try:
             self.deliver(run)
         except Exception as error:
-            run.update(delivery_error=f"{type(error).__name__}: {error}", delivery_failed_at=now(),
-                       delivery_attempts=run.get("delivery_attempts", 0) + 1)
+            failed_at = now()
+            run.update(
+                delivery_error=f"{type(error).__name__}: {error}",
+                delivery_first_failed_at=run.get("delivery_first_failed_at") or failed_at,
+                delivery_failed_at=failed_at,
+                delivery_attempts=run.get("delivery_attempts", 0) + 1,
+                delivery_retry_stage="结果待回写",
+            )
             self.store.put(run)
             log.error("交付 %s 暂未完成，只暂停该任务：%s", run["id"], run["delivery_error"])
+            self.sync_delivery_retry_summary(run, failed_at)
         self.flush_stats(run)
 
-    def complete(self, run):
+    def complete(self, run, *, delivered_at=None):
         run["phase"] = "complete"
         run.pop("delivery_error", None)
+        run.pop("progress_retry", None)
+        if delivered_at:
+            run["delivered_at"] = delivered_at
+            if run.get("delivery_attempts") and (first := run.get("delivery_first_failed_at") or run.get("delivery_failed_at")):
+                if (wait := elapsed_seconds(first, delivered_at)) is not None:
+                    run["delivery_wait_seconds"] = round(wait, 3)
         self.store.put(run, stats=self.timing_stats(run))
 
     def flush_stats(self, run=None):
@@ -681,9 +809,10 @@ class Worker:
             run.update(phase="hold", error="交付期间路由或状态变化，请人工对账")
             self.store.put(run)
             return
-        summary = "已完成，等你验收。" if run["target_status"] == "待我验收" else "任务需要你处理，请查看回复。"
+        delivered_at = now()
+        summary = format_final_summary(run, delivered_at)
         self.notion.update(run["page_id"], status=run["target_status"], summary=summary)
-        self.complete(run)
+        self.complete(run, delivered_at=delivered_at)
         log.info("交付 %s -> %s", run["id"], run["target_status"])
 
     def conversation_message(self, run, key, message, discussion_id=None):
@@ -770,7 +899,7 @@ class Worker:
                 run.update(phase="hold", error="附属 Agent 交付期间路由变化，请人工对账")
                 self.store.put(run)
             else:
-                self.complete(run)
+                self.complete(run, delivered_at=now())
             return
         page = self.notion.page(run["page_id"])
         if (value(page, "最近运行 ID") != run["id"] or not self.route_matches(page, run)
@@ -778,9 +907,10 @@ class Worker:
             run.update(phase="hold", error="交付期间路由或状态变化，请人工对账")
             self.store.put(run)
             return
-        summary = "已完成，等你验收。" if run["target_status"] == "待我验收" else "任务需要你处理，请查看回复。"
+        delivered_at = now()
+        summary = format_final_summary(run, delivered_at)
         self.notion.update(run["page_id"], status=run["target_status"], summary=summary)
-        self.complete(run)
+        self.complete(run, delivered_at=delivered_at)
         log.info("评论交付 %s -> %s", run["id"], run["target_status"])
 
     def ensure_user_timeline_entry(self, run, section_id):
@@ -825,7 +955,7 @@ class Worker:
                 run.update(phase="hold", error="附属 Agent 交付期间路由变化，请人工对账")
                 self.store.put(run)
             else:
-                self.complete(run)
+                self.complete(run, delivered_at=now())
             return
         page = self.notion.page(run["page_id"])
         if (value(page, "最近运行 ID") != run["id"] or not self.route_matches(page, run)
@@ -833,9 +963,10 @@ class Worker:
             run.update(phase="hold", error="交付期间路由或状态变化，请人工对账")
             self.store.put(run)
             return
-        summary = "已完成，等你验收。" if run["target_status"] == "待我验收" else "任务需要你处理，请查看回复。"
+        delivered_at = now()
+        summary = format_final_summary(run, delivered_at)
         self.notion.update(run["page_id"], status=run["target_status"], summary=summary)
-        self.complete(run)
+        self.complete(run, delivered_at=delivered_at)
         log.info("正文交付 %s -> %s", run["id"], run["target_status"])
 
     def reject(self, page, reason):
@@ -849,6 +980,9 @@ class Worker:
         elif value(current, "执行机器") != self.config.machine_id:
             return
         self.notion.update(page["id"], status="草稿", summary="未接单：" + reason)
+        existing_retry = self.store.get_network_retry("card", page["id"])
+        if existing_retry and existing_retry["data"].get("source") == "todo_claim":
+            self.store.clear_network_retry("card", page["id"])
 
     async def accept(self, page, trigger=None, agent=None, comments=(), *, supplements=(), background=False,
                      automatic=None, source=None, steer_source=None):
@@ -976,6 +1110,13 @@ class Worker:
                 if parent_meta and "parent" in snapshot:
                     snapshot["parent"] = {**snapshot["parent"], "images": parent_meta}
             started_at = now()
+            card_retry = self.consume_card_claim_retry(page["id"], trigger=trigger, automatic=automatic)
+            trigger_created_at = trigger.get("created_time") if trigger and not automatic else None
+            claim_wait_seconds = None
+            if trigger_created_at:
+                claim_wait_seconds = elapsed_seconds(trigger_created_at, started_at)
+            elif card_retry:
+                claim_wait_seconds = elapsed_seconds(card_retry["first_failed_at"], started_at)
             initial_comments = {}
             try:
                 initial_comments["initial_comment_ids"] = [comment["id"] for comment in self.notion.list_comments(page["id"])]
@@ -989,6 +1130,15 @@ class Worker:
                    "run_dir": str(run_dir), "started_at": started_at, "delivery_format": "page_timeline",
                    "workspace_guide": {"page_id": self.config.agent_guide_page_id, "content": guide},
                    **prepared, **initial_comments}
+            if trigger_created_at:
+                run["trigger_created_at"] = trigger_created_at
+            if claim_wait_seconds is not None:
+                run["claim_wait_seconds"] = round(claim_wait_seconds, 3)
+            if card_retry and card_retry.get("attempts", 0) > 0:
+                run["claim_retry_attempts"] = card_retry["attempts"]
+                run["claim_retry_first_failed_at"] = card_retry["first_failed_at"]
+                run["claim_retry_last_failed_at"] = card_retry["last_failed_at"]
+                run["claim_retry_last_error"] = card_retry["last_error"]
             if resolved_images:
                 run["images"] = resolved_images
             run["execution_data_source_id"] = self.config.execution_data_source_id
@@ -1007,14 +1157,14 @@ class Worker:
                            + "\n\n可见评论：\n" + "\n".join(text_of(c.get("rich_text", [])) for c in comments)[-24000:])
             if automatic:
                 run["automatic"] = automatic
-            self.store.put(run)
+            self.store.put(run, clear_card_retry=True)
         finally:
             self._release_in_flight_images(in_flight_hashes)
         (run_dir / "snapshot.json").write_text(json.dumps(run, ensure_ascii=False, indent=2))
         # Ambiguous claim response leaves a durable claimed record; recovery will reconcile, not launch.
         try:
             self.notion.update(page["id"], status="执行中", run_id=run_id,
-                               summary=f"{run['agent']} 正在处理这个任务。")
+                               summary=format_claim_summary(run))
         except NotionError:
             # For an automatic claim, a matching remote receipt proves the write landed.
             if not automatic or value(self.notion.page(page["id"]), "最近运行 ID") != run_id:
@@ -1072,14 +1222,20 @@ class Worker:
         self.try_deliver(run)
 
     def flush_progress(self):
-        current_time = datetime.now(timezone.utc).timestamp()
+        current_dt = datetime.now(timezone.utc)
+        current_time = current_dt.timestamp()
         for run, task in self.jobs.values():
             if task.done() or run["phase"] != "running" or not updates_issue_status(run):
+                continue
+            latest = self.store.latest_status_run(run["page_id"])
+            if not latest or latest["id"] != run["id"]:
                 continue
             stream = self.progress_streams.get(run["id"])
             if stream is None:
                 stream = self.progress_streams[run["id"]] = ProgressStream(run["agent"])
-            summary = stream.summary(Path(run["run_dir"]) / "events.jsonl", current_time)
+            summary = format_running_progress_summary(
+                run, stream.summary(Path(run["run_dir"]) / "events.jsonl", current_time)
+            )
             if summary is None or summary == run.get("last_progress_summary"):
                 continue
             try:
@@ -1090,7 +1246,19 @@ class Worker:
                 if value(page, "运行摘要") != summary:
                     self.notion.update(run["page_id"], summary=summary)
                 run["last_progress_summary"] = summary
+                if run.pop("progress_retry", None) is not None:
+                    self.store.put(run)
             except NotionError as error:
+                failed_at = current_dt.isoformat()
+                retry = run.get("progress_retry") or {}
+                run["progress_retry"] = {
+                    "stage": "进度回写",
+                    "attempts": retry.get("attempts", 0) + 1,
+                    "first_failed_at": retry.get("first_failed_at") or failed_at,
+                    "last_failed_at": failed_at,
+                    "last_error": f"{type(error).__name__}: {error}",
+                }
+                self.store.put(run)
                 log.warning("执行进度回写待重试：%s", error)
 
     async def publish_progress(self):
@@ -1110,21 +1278,36 @@ class Worker:
                 return []
             if background and len(self.jobs) >= self.config.max_parallel_projects:
                 return []
-        self.refresh_projects(sync=not dry_run)
+        try:
+            self.refresh_projects(sync=not dry_run)
+        except NotionError as error:
+            if not dry_run:
+                self.record_global_scan_failure("刷新项目配置", error)
+            raise
         if not dry_run and await self.scan_comments(background=background):
+            self.clear_global_scan_failure()
             return []
-        if getattr(self.notion, "project_property_type", None) == "relation":
-            rows = self.notion.query(self.config.machine_id, project_ids=list(self.config.projects))
-        else:
-            rows = self.notion.query(self.config.machine_id)
+        try:
+            if getattr(self.notion, "project_property_type", None) == "relation":
+                rows = self.notion.query(self.config.machine_id, project_ids=list(self.config.projects))
+            else:
+                rows = self.notion.query(self.config.machine_id)
+        except NotionError as error:
+            if not dry_run:
+                self.record_global_scan_failure("扫描待办任务", error)
+            raise
+        if not dry_run:
+            self.clear_global_scan_failure()
         result = []
         for page in rows:
+            eligible_before_body = False
             try:
                 page = self.effective_page(page)
                 if self.foreign_child_project(page) or (background and self.project_busy(page)):
                     continue
                 reason = self.candidate(page)
                 if not reason:
+                    eligible_before_body = True
                     try:
                         body, body_images = self.read_body_and_images(page["id"], start_index=1, source="body")
                         parent_images = []
@@ -1141,6 +1324,11 @@ class Worker:
             except Exception as error:
                 # One unreadable card must not stop the rest of the queue.
                 log.error("任务 %s 读取失败，本轮跳过：%s: %s", page["id"], type(error).__name__, error)
+                if not dry_run and isinstance(error, NotionError):
+                    self.record_card_claim_retry(
+                        page, error, detail="读取任务", source="todo_claim",
+                        known_pending=eligible_before_body,
+                    )
                 result.append({"id": page["id"], "title": value(page, "任务"), "eligible": False, "reason": f"读取失败：{error}"})
                 continue
             result.append({"id": page["id"], "title": value(page, "任务"), "eligible": not bool(reason), "reason": reason})
@@ -1160,6 +1348,11 @@ class Worker:
             except Exception as error:
                 log.error("任务 %s 处理失败，只影响该任务：%s: %s", page["id"], type(error).__name__, error)
                 if len(self.store.history(page["id"])) == claimed:
+                    if isinstance(error, NotionError) and not reason:
+                        self.record_card_claim_retry(
+                            page, error, detail="接单准备", source="todo_claim",
+                            known_pending=True,
+                        )
                     continue
             # Single task per scan; poll picks up freshly edited priorities/configuration.
             break
@@ -1276,10 +1469,14 @@ class Worker:
 
     async def scan_comments(self, *, background=False):
         """Poll all local issues, regardless of status; durable triggers prevent replay."""
-        if getattr(self.notion, "project_property_type", None) == "relation":
-            rows = self.notion.query(self.config.machine_id, project_ids=list(self.config.projects), status=None)
-        else:
-            rows = self.notion.query(self.config.machine_id, status=None)
+        try:
+            if getattr(self.notion, "project_property_type", None) == "relation":
+                rows = self.notion.query(self.config.machine_id, project_ids=list(self.config.projects), status=None)
+            else:
+                rows = self.notion.query(self.config.machine_id, status=None)
+        except NotionError as error:
+            self.record_global_scan_failure("扫描评论", error)
+            raise
         since = datetime.fromisoformat(self.store.comments_since)
         for page in rows:
             if page.get("archived") or page.get("in_trash"):
@@ -1295,6 +1492,10 @@ class Worker:
                 log.error("任务 %s 评论处理失败，只影响该任务：%s: %s", page["id"], type(error).__name__, error)
                 if len(self.store.history(page["id"])) != claimed:
                     return True
+                if isinstance(error, NotionError) and not getattr(error, "_recorded_card_claim_retry", False):
+                    self.record_card_claim_retry(
+                        page, error, detail="读取评论", source="comment_list", known_pending=False
+                    )
         return False
 
     async def scan_page_comments(self, page, since, background):
@@ -1397,6 +1598,13 @@ class Worker:
                                   steer_source=steer_source)
             except ValueError as error:
                 self.comment_problem(page, batch_comments[0], agent, str(error))
+            except NotionError as error:
+                if len(self.store.history(page["id"])) == len(history):
+                    self.record_card_claim_retry(
+                        page, error, detail="评论接单", source="comment_claim",
+                        known_pending=True, trigger_created_at=batch_comments[0].get("created_time"),
+                    )
+                raise
             if self.store.triggered(page["id"], batch_comments[0]["id"], agent):
                 for e in batch:
                     e_item = e["item"]
@@ -1405,6 +1613,10 @@ class Worker:
                         await self.steer_notice(e_item)
                 return True
             index += len(batch)
+        if not any(not entry["reason"] for entry in pending):
+            existing_retry = self.store.get_network_retry("card", page["id"])
+            if existing_retry and existing_retry["data"].get("source") in ("comment_list", "comment_claim"):
+                self.store.clear_network_retry("card", page["id"])
         return await self.scan_actions(page, background)
 
     async def scan_actions(self, page, background):
@@ -1472,6 +1684,8 @@ class Worker:
                     log.info("扫描完成：本机项目 %s", ", ".join(p.get("name", k) for k, p in self.config.projects.items()) or "无")
                     delay = self.config.poll_seconds
                 except Exception as error:
+                    if isinstance(error, NotionError) and not getattr(error, "_recorded_global_scan_failure", False):
+                        self.record_global_scan_failure("扫描看板", error)
                     log.error("扫描失败：%s: %s", type(error).__name__, error)
                     delay = min(max(delay * 2, 1), 300)
                 await asyncio.sleep(delay)

@@ -1,11 +1,120 @@
 from __future__ import annotations
 
+from datetime import datetime
 import json
 import math
 
 
 PROGRESS_MESSAGE = "notion_progress"
 MAX_REPORT_SIZE = 4096
+
+
+def parse_iso(value):
+    if isinstance(value, datetime):
+        return value if value.tzinfo is not None else None
+    if not isinstance(value, str) or not value.strip():
+        return None
+    try:
+        dt = datetime.fromisoformat(value.strip().replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    return dt if dt.tzinfo is not None else None
+
+
+def elapsed_seconds(start, end):
+    start_dt = parse_iso(start)
+    end_dt = parse_iso(end)
+    if start_dt is None or end_dt is None:
+        return None
+    return max(0.0, (end_dt - start_dt).total_seconds())
+
+
+def format_wait_duration(seconds):
+    seconds = max(0.0, float(seconds))
+    if seconds < 60:
+        return "不足 1 分钟"
+    total_minutes = int(seconds // 60)
+    if total_minutes < 60:
+        return f"{total_minutes} 分钟"
+    hours, minutes = divmod(total_minutes, 60)
+    return f"{hours} 小时 {minutes} 分钟" if minutes else f"{hours} 小时"
+
+
+def _wait_phrase(seconds):
+    if seconds is None:
+        return ""
+    duration = format_wait_duration(seconds)
+    return f"等待{duration}" if duration.startswith("不足") else f"等待 {duration}"
+
+
+def claim_wait_fact(run):
+    wait_seconds = run.get("claim_wait_seconds")
+    attempts = run.get("claim_retry_attempts", 0) or 0
+    if attempts > 0:
+        if wait_seconds is not None:
+            duration = format_wait_duration(wait_seconds)
+            wait_text = f"接单等待{duration}" if duration.startswith("不足") else f"接单等待 {duration}"
+            return f"{wait_text}（接单重试 {attempts} 次）"
+        return f"接单重试 {attempts} 次"
+    if wait_seconds is not None and wait_seconds >= 60:
+        return f"接单等待 {format_wait_duration(wait_seconds)}"
+    return ""
+
+
+def format_claim_retry_summary(attempts, wait_seconds):
+    if not attempts or attempts < 1:
+        return None
+    parts = ["等待接单", f"已重试 {attempts} 次"]
+    if phrase := _wait_phrase(wait_seconds):
+        parts.append(phrase)
+    return " · ".join(parts)
+
+
+def format_claim_summary(run):
+    if fact := claim_wait_fact(run):
+        return f"{run['agent']} 正在处理这个任务 · {fact}"
+    return f"{run['agent']} 正在处理这个任务。"
+
+
+def format_running_progress_summary(run, progress_summary):
+    if progress_summary is None:
+        return None
+    if fact := claim_wait_fact(run):
+        return f"{progress_summary} · {fact}"
+    return progress_summary
+
+
+def format_delivery_retry_summary(run, current_time):
+    attempts = run.get("delivery_attempts", 0) or 0
+    if attempts < 1:
+        return None
+    stage = run.get("delivery_retry_stage") or "结果待回写"
+    first_failed = run.get("delivery_first_failed_at") or run.get("delivery_failed_at")
+    wait_seconds = elapsed_seconds(first_failed, current_time) if first_failed else None
+    parts = [stage, f"已重试 {attempts} 次"]
+    if phrase := _wait_phrase(wait_seconds):
+        parts.append(phrase)
+    return " · ".join(parts)
+
+
+def format_final_summary(run, delivered_at=None):
+    base = "已完成，等你验收" if run.get("target_status") == "待我验收" else "任务需要你处理，请查看回复"
+    facts = []
+    if fact := claim_wait_fact(run):
+        facts.append(fact)
+    attempts = run.get("delivery_attempts", 0) or 0
+    if attempts > 0:
+        wait_seconds = run.get("delivery_wait_seconds")
+        if wait_seconds is None and delivered_at is not None:
+            first_failed = run.get("delivery_first_failed_at") or run.get("delivery_failed_at")
+            wait_seconds = elapsed_seconds(first_failed, delivered_at) if first_failed else None
+        if wait_seconds is not None and wait_seconds >= 60:
+            facts.append(f"结果回写重试 {attempts} 次（等待 {format_wait_duration(wait_seconds)}）")
+        else:
+            facts.append(f"结果回写重试 {attempts} 次")
+    if facts:
+        return base + " · " + " · ".join(facts)
+    return base + "。"
 
 
 def report_fields(report):

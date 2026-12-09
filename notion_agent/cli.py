@@ -116,11 +116,22 @@ def run(args):
         return
     store = Store(config.state_dir)
     if args.action == "status":
-        for r in store.all():
-            print(json.dumps({key: r.get(key) for key in ("id", "page_id", "phase", "agent", "workspace", "session_id", "error",
-                                                          "delivery_error", "delivery_attempts")}, ensure_ascii=False))
-        for item in store.pending_stats():
-            print(json.dumps({"pending_stats": item["channel"], **item}, ensure_ascii=False))
+        try:
+            for r in store.all():
+                row = {key: r.get(key) for key in ("id", "page_id", "phase", "agent", "workspace", "session_id", "error",
+                                                   "delivery_error", "delivery_attempts")}
+                for key in ("trigger_created_at", "claim_wait_seconds", "claim_retry_attempts",
+                            "delivery_retry_stage", "delivery_first_failed_at", "delivery_failed_at",
+                            "delivery_wait_seconds", "progress_retry"):
+                    if r.get(key) is not None:
+                        row[key] = r[key]
+                print(json.dumps(row, ensure_ascii=False))
+            for item in store.network_retries():
+                print(json.dumps({"network_retry": item["scope"], **item}, ensure_ascii=False))
+            for item in store.pending_stats():
+                print(json.dumps({"pending_stats": item["channel"], **item}, ensure_ascii=False))
+        finally:
+            store.db.close()
         return
     if args.action == "logs":
         r = store.get(args.run_id)

@@ -2520,6 +2520,8 @@ print(json.dumps({"type": "result", "subtype": "success", "session_id": "claude-
         worker = self.worker()
         await worker.scan()
         self.assert_delivery_pending()
+        self.assertEqual(value(self.notion.p, "状态"), "待我验收")
+        self.assertEqual(value(self.notion.p, "运行摘要"), "已完成，等你验收。")
         await worker.scan()
         self.assertEqual(self.calls, 1)
         self.assertEqual(len(self.notion.blocks), 0)
@@ -2549,6 +2551,440 @@ print(json.dumps({"type": "result", "subtype": "success", "session_id": "claude-
             await self.worker().scan()
         self.assertEqual(self.calls, 0)
 
+    async def test_preclaim_global_outage_records_locally_shows_claim_wait_and_keeps_exec_timing_separate(self):
+        self.config.execution_data_source_id = "records"
+        self.notion.update("page-1", status="草稿", summary="原摘要")
+        self.add_card("page-2", "demo")
+        self.notion.update("page-2", status="完成", summary="另一张卡已完成")
+        self.incoming("@codex 请整理 DS 文档大纲", "c-1114", created="2026-12-10T03:14:00Z")
+
+        original_query = self.notion.query
+        offline = True
+
+        def flaky_query(machine, project_ids=None, status="待办"):
+            if offline:
+                raise NotionError("Notion POST data_sources/tasks/query: 网络错误或响应不确定")
+            return original_query(machine, project_ids=project_ids, status=status)
+
+        self.notion.query = flaky_query
+        worker = self.worker()
+
+        async def timed_runner(config, run, store):
+            clock.now.return_value = datetime.fromisoformat("2026-12-10T03:42:00+00:00")
+            await self.fake_runner(config, run, store)
+
+        worker.runner = timed_runner
+
+        with patch("notion_agent.worker.datetime", wraps=datetime) as clock:
+            for ts in ("2026-12-10T03:15:00+00:00", "2026-12-10T03:25:00+00:00", "2026-12-10T03:35:00+00:00"):
+                clock.now.return_value = datetime.fromisoformat(ts)
+                with self.assertRaises(NotionError):
+                    await worker.scan()
+
+            retries = self.store.network_retries("global")
+            self.assertEqual(len(retries), 1)
+            self.assertEqual(retries[0]["stage"], "全局扫描")
+            self.assertEqual(retries[0]["attempts"], 3)
+            self.assertEqual(retries[0]["first_failed_at"], "2026-12-10T03:15:00+00:00")
+            self.assertEqual(retries[0]["last_failed_at"], "2026-12-10T03:35:00+00:00")
+            self.assertTrue(retries[0]["data"]["active"])
+            self.assertEqual(value(self.notion.p, "运行摘要"), "原摘要")
+            self.assertEqual(value(self.notion.card("page-2"), "运行摘要"), "另一张卡已完成")
+
+            with redirect_stdout(io.StringIO()) as output:
+                cli.run(cli.parser().parse_args(["--config", str(self.path), "status"]))
+            status_rows = [json.loads(line) for line in output.getvalue().splitlines() if line.strip()]
+            global_row = next(r for r in status_rows if r.get("network_retry") == "global")
+            self.assertEqual(global_row["attempts"], 3)
+            self.assertEqual(global_row["stage"], "全局扫描")
+            self.assertIn("网络错误", global_row["last_error"])
+
+            offline = False
+            clock.now.return_value = datetime.fromisoformat("2026-12-10T03:40:00+00:00")
+            await worker.scan()
+
+        self.assertEqual(self.calls, 1)
+        run, = self.store.history("page-1")
+        self.assertEqual(run["started_at"], "2026-12-10T03:40:00+00:00")
+        self.assertEqual(run["ended_at"], "2026-12-10T03:42:00+00:00")
+        self.assertEqual(run["trigger_created_at"], "2026-12-10T03:14:00Z")
+        self.assertEqual(run["claim_wait_seconds"], 1560.0)
+        self.assertNotIn("claim_retry_attempts", run)
+        # Global scan outage recovers locally and never marks cards with card-level retries.
+        recovered = self.store.get_network_retry("global", "scan")
+        self.assertFalse(recovered["data"]["active"])
+        self.assertEqual(recovered["data"]["recovered_at"], "2026-12-10T03:42:00+00:00")
+        self.assertEqual(value(self.notion.card("page-2"), "运行摘要"), "另一张卡已完成")
+        # Claim summary and final summary both report the 26-minute wait, without card retry counts.
+        claim_write = next(w for w in self.notion.writes if w[0] == "执行中" and w[1] == run["id"])
+        self.assertEqual(claim_write[2], "Codex 正在处理这个任务 · 接单等待 26 分钟")
+        self.assertEqual(value(self.notion.p, "运行摘要"), "已完成，等你验收 · 接单等待 26 分钟")
+        # Execution timing starts from claim (03:40 -> 03:42 = 120s), separate from claim wait.
+        self.assertEqual(self.store.timing_stats("page-1")["latest_seconds"], 120.0)
+        self.assertEqual(self.notion.timing_writes[-1]["latest_seconds"], 120.0)
+        self.assertEqual(self.notion.execution_records[run["id"]]["start"], "2026-12-10T03:40:00+00:00")
+        self.assertEqual(self.notion.execution_records[run["id"]]["end"], "2026-12-10T03:42:00+00:00")
+
+    async def test_card_specific_preclaim_retry_updates_summary_and_carries_into_claim(self):
+        self.notion.update("page-1", status="草稿")
+        self.incoming("@codex 请排查问题", "c-preclaim", created="2026-12-10T03:14:00Z")
+
+        original_body = self.notion.body
+        body_failures = [True]
+
+        def flaky_body(page_id):
+            if body_failures[0] and page_id == "page-1":
+                raise NotionError("Notion GET blocks/page-1/children: HTTP 502")
+            return original_body(page_id)
+
+        self.notion.body = flaky_body
+        started, release = asyncio.Event(), asyncio.Event()
+
+        async def paused_runner(config, run, store):
+            run["phase"] = "running"
+            started.set()
+            await release.wait()
+            await self.fake_runner(config, run, store)
+
+        worker = self.worker()
+        worker.runner = paused_runner
+
+        with patch("notion_agent.worker.datetime", wraps=datetime) as clock:
+            clock.now.return_value = datetime.fromisoformat("2026-12-10T03:16:00+00:00")
+            await worker.scan()
+            self.assertEqual(value(self.notion.p, "状态"), "草稿")
+            self.assertEqual(value(self.notion.p, "运行摘要"), "等待接单 · 已重试 1 次 · 等待 2 分钟")
+
+            # Calling sync again with unchanged text must not write redundantly.
+            writes_before = len(self.notion.writes)
+            worker.sync_claim_retry_summary("page-1", self.store.get_network_retry("card", "page-1"),
+                                            "2026-12-10T03:16:10+00:00")
+            self.assertEqual(len(self.notion.writes), writes_before)
+
+            clock.now.return_value = datetime.fromisoformat("2026-12-10T03:18:00+00:00")
+            await worker.scan()
+            self.assertEqual(value(self.notion.p, "运行摘要"), "等待接单 · 已重试 2 次 · 等待 4 分钟")
+            card_retry = self.store.get_network_retry("card", "page-1")
+            self.assertEqual(card_retry["attempts"], 2)
+
+            body_failures[0] = False
+            clock.now.return_value = datetime.fromisoformat("2026-12-10T03:20:00+00:00")
+            await worker.scan(background=True)
+            await started.wait()
+            run, job = next(iter(worker.jobs.values()))
+            try:
+                self.assertEqual(run["claim_retry_attempts"], 2)
+                self.assertEqual(run["claim_wait_seconds"], 360.0)
+                self.assertIsNone(self.store.get_network_retry("card", "page-1"))
+                self.assertEqual(value(self.notion.p, "运行摘要"),
+                                 "Codex 正在处理这个任务 · 接单等待 6 分钟（接单重试 2 次）")
+
+                report = {"type": "notion_progress", "percent": 40, "remaining_minutes": 5, "stage": "正在定位原因"}
+                event = {"type": "item.completed", "item": {"type": "agent_message", "text": json.dumps(report)}}
+                with (Path(run["run_dir"]) / "events.jsonl").open("a") as stream:
+                    stream.write(json.dumps(event) + "\n")
+                worker.flush_progress()
+                self.assertEqual(
+                    value(self.notion.p, "运行摘要"),
+                    "████░░░░░░ 40% · 正在定位原因 · 约剩 5 分钟 · 接单等待 6 分钟（接单重试 2 次）",
+                )
+            finally:
+                clock.now.return_value = datetime.fromisoformat("2026-12-10T03:21:00+00:00")
+                release.set()
+                await job
+
+        self.assertEqual(value(self.notion.p, "状态"), "待我验收")
+        self.assertEqual(value(self.notion.p, "运行摘要"), "已完成，等你验收 · 接单等待 6 分钟（接单重试 2 次）")
+
+    async def test_list_comments_failure_stays_local_until_comment_confirmed_and_clears_when_idle(self):
+        self.notion.update("page-1", status="草稿", summary="原草稿摘要")
+        self.add_card("page-2", "demo")
+        self.notion.update("page-2", status="完成", summary="已完成，等你验收。")
+        self.incoming("@codex 开始分析", "c-wait", created="2026-12-10T03:14:00Z")
+
+        original_list = self.notion.list_comments
+        comments_down = [True]
+
+        def flaky_list(page_id):
+            if comments_down[0]:
+                raise NotionError(f"Notion GET comments?block_id={page_id}: HTTP 502")
+            return original_list(page_id)
+
+        self.notion.list_comments = flaky_list
+        worker = self.worker()
+
+        with patch("notion_agent.worker.datetime", wraps=datetime) as clock:
+            clock.now.return_value = datetime.fromisoformat("2026-12-10T03:16:00+00:00")
+            await worker.scan()
+            # Neither card has confirmed a pending comment yet, so neither summary is touched.
+            self.assertEqual(value(self.notion.p, "运行摘要"), "原草稿摘要")
+            self.assertEqual(value(self.notion.card("page-2"), "运行摘要"), "已完成，等你验收。")
+            self.assertEqual(self.store.get_network_retry("card", "page-1")["attempts"], 1)
+            self.assertEqual(self.store.get_network_retry("card", "page-2")["attempts"], 1)
+
+            comments_down[0] = False
+            clock.now.return_value = datetime.fromisoformat("2026-12-10T03:18:00+00:00")
+            await worker.scan()
+            # Scan again so page-2 is also scanned and its stale list_comments retry clears.
+            await worker.scan()
+
+        run, = self.store.history("page-1")
+        self.assertEqual(run["claim_retry_attempts"], 1)
+        self.assertEqual(run["claim_wait_seconds"], 240.0)
+        self.assertEqual(value(self.notion.p, "运行摘要"), "已完成，等你验收 · 接单等待 4 分钟（接单重试 1 次）")
+        self.assertIsNone(self.store.get_network_retry("card", "page-2"))
+        self.assertEqual(value(self.notion.card("page-2"), "运行摘要"), "已完成，等你验收。")
+
+    async def test_delivery_retry_distinguishes_retry_from_execution_dedupes_writes_and_recovers_without_duplicates(self):
+        self.notion = RemoteCommentNotion(page())
+        original_request = self.notion.request
+        reply_failures_remaining = [3]
+
+        def flaky_request(method, path, body=None):
+            if (method == "POST" and path == "comments"
+                    and body.get("display_name", {}).get("custom", {}).get("name") != "调度程序"
+                    and reply_failures_remaining[0] > 0):
+                reply_failures_remaining[0] -= 1
+                if reply_failures_remaining[0] == 2:
+                    # First attempt writes remotely and loses response; later attempts fail before reaching Notion.
+                    self.notion.reply_fault = "lost"
+                    return original_request(method, path, body)
+                raise NotionError("Notion POST comments: HTTP 502")
+            return original_request(method, path, body)
+
+        self.notion.request = flaky_request
+
+        started, release = asyncio.Event(), asyncio.Event()
+
+        async def runner(config, run, store):
+            run["phase"] = "running"
+            started.set()
+            await release.wait()
+            await self.fake_runner(config, run, store)
+
+        worker = self.worker()
+        worker.runner = runner
+
+        with patch("notion_agent.worker.datetime", wraps=datetime) as clock:
+            clock.now.return_value = datetime.fromisoformat("2026-12-10T04:00:00+00:00")
+            await worker.scan(background=True)
+            await started.wait()
+            run, job = next(iter(worker.jobs.values()))
+            if worker.claim_notice_task is not None:
+                await worker.claim_notice_task
+
+            report = {"type": "notion_progress", "percent": 40, "remaining_minutes": 5, "stage": "正在实现功能"}
+            event = {"type": "item.completed", "item": {"type": "agent_message", "text": json.dumps(report)}}
+            with (Path(run["run_dir"]) / "events.jsonl").open("a") as stream:
+                stream.write(json.dumps(event) + "\n")
+            worker.flush_progress()
+            self.assertEqual(value(self.notion.p, "运行摘要"), "████░░░░░░ 40% · 正在实现功能 · 约剩 5 分钟")
+
+            # Finish execution at 04:01 -> attempt 1 of delivery fails (response lost).
+            clock.now.return_value = datetime.fromisoformat("2026-12-10T04:01:00+00:00")
+            release.set()
+            await job
+            self.assertEqual(self.calls, 1)
+            self.assertEqual(value(self.notion.p, "状态"), "执行中")
+            self.assertEqual(value(self.notion.p, "运行摘要"), "结果待回写 · 已重试 1 次 · 等待不足 1 分钟")
+
+            # Attempt 2 fails at 04:03 -> retry summary updates.
+            # Note: RemoteCommentNotion reconciles lost comment via GET comments on retry, so fail GET comments for attempts 2 & 3.
+            def fail_get_comments_twice(method, path, body=None):
+                if method == "GET" and path.startswith("comments?") and reply_failures_remaining[0] > 0:
+                    reply_failures_remaining[0] -= 1
+                    raise NotionError("Notion GET comments: HTTP 502")
+                return original_request(method, path, body)
+
+            self.notion.request = fail_get_comments_twice
+            clock.now.return_value = datetime.fromisoformat("2026-12-10T04:03:00+00:00")
+            await worker.scan()
+            self.assertEqual(value(self.notion.p, "运行摘要"), "结果待回写 · 已重试 2 次 · 等待 2 分钟")
+
+            # Attempt 3 fails at 04:05 -> retry summary matches prompt example format.
+            clock.now.return_value = datetime.fromisoformat("2026-12-10T04:05:00+00:00")
+            await worker.scan()
+            self.assertEqual(value(self.notion.p, "运行摘要"), "结果待回写 · 已重试 3 次 · 等待 4 分钟")
+
+            # Redundant sync with identical text does not write again.
+            writes_before = len(self.notion.writes)
+            worker.sync_delivery_retry_summary(self.store.get(run["id"]), "2026-12-10T04:05:10+00:00")
+            self.assertEqual(len(self.notion.writes), writes_before)
+
+            # Status CLI reports delivery retry details locally.
+            with redirect_stdout(io.StringIO()) as output:
+                cli.run(cli.parser().parse_args(["--config", str(self.path), "status"]))
+            status_rows = [json.loads(line) for line in output.getvalue().splitlines() if line.strip()]
+            run_row = next(r for r in status_rows if r.get("id") == run["id"])
+            self.assertEqual(run_row["delivery_attempts"], 3)
+            self.assertEqual(run_row["delivery_retry_stage"], "结果待回写")
+            self.assertEqual(run_row["delivery_first_failed_at"], "2026-12-10T04:01:00+00:00")
+
+            # Attempt 4 at 04:06 recovers -> reconciles without duplicate blocks or comments.
+            clock.now.return_value = datetime.fromisoformat("2026-12-10T04:06:00+00:00")
+            await worker.scan()
+
+        self.assertEqual(self.calls, 1)
+        self.assertEqual(value(self.notion.p, "状态"), "待我验收")
+        self.assertEqual(value(self.notion.p, "运行摘要"), "已完成，等你验收 · 结果回写重试 3 次（等待 5 分钟）")
+        # Exactly one timeline entry and two comments (claim notice + reconciled reply notice).
+        section_id = self.notion.page_blocks["page-1"][0]["id"]
+        self.assertEqual(len(self.notion.page_blocks[section_id]), 1)
+        self.assertEqual(len(self.notion.posts), 2)
+        self.assertEqual(self.store.timing_stats("page-1")["latest_seconds"], 60.0)
+        done = self.store.get(run["id"])
+        self.assertEqual(done["phase"], "complete")
+        self.assertEqual(done["delivery_wait_seconds"], 300.0)
+        self.assertNotIn("delivery_error", done)
+
+    async def test_delivery_retry_when_notion_completely_down_backfills_fact_on_recovery(self):
+        self.notion = RemoteCommentNotion(page())
+        original_page = self.notion.page
+        original_update = self.notion.update
+        down = [False]
+
+        def flaky_page(page_id):
+            if down[0]:
+                raise NotionError(f"Notion GET pages/{page_id}: 网络错误或响应不确定")
+            return original_page(page_id)
+
+        def flaky_update(page_id, status=None, run_id=None, summary=None):
+            if down[0]:
+                raise NotionError(f"Notion PATCH pages/{page_id}: 网络错误或响应不确定")
+            return original_update(page_id, status=status, run_id=run_id, summary=summary)
+
+        self.notion.page = flaky_page
+        self.notion.update = flaky_update
+
+        async def runner(config, run, store):
+            await self.fake_runner(config, run, store)
+            down[0] = True
+
+        worker = self.worker()
+        worker.runner = runner
+
+        with patch("notion_agent.worker.datetime", wraps=datetime) as clock:
+            clock.now.return_value = datetime.fromisoformat("2026-12-10T05:00:00+00:00")
+            await worker.scan()
+            if worker.claim_notice_task is not None:
+                await worker.claim_notice_task
+            run = self.assert_delivery_pending()
+            self.assertEqual(run["delivery_attempts"], 1)
+            self.assertEqual(value(self.notion.p, "运行摘要"), "Codex 正在处理这个任务。")
+
+            clock.now.return_value = datetime.fromisoformat("2026-12-10T05:02:00+00:00")
+            worker.recover()
+            run = self.store.get(run["id"])
+            self.assertEqual(run["delivery_attempts"], 2)
+            self.assertEqual(value(self.notion.p, "运行摘要"), "Codex 正在处理这个任务。")
+
+            down[0] = False
+            clock.now.return_value = datetime.fromisoformat("2026-12-10T05:03:00+00:00")
+            await worker.scan()
+
+        self.assertEqual(self.calls, 1)
+        self.assertEqual(value(self.notion.p, "状态"), "待我验收")
+        self.assertEqual(value(self.notion.p, "运行摘要"), "已完成，等你验收 · 结果回写重试 2 次（等待 3 分钟）")
+        section_id = self.notion.page_blocks["page-1"][0]["id"]
+        self.assertEqual(len(self.notion.page_blocks[section_id]), 1)
+
+    async def test_old_run_retry_state_cannot_overwrite_newer_run_summary(self):
+        self.notion.fail_delivery_once = True
+        worker = self.worker()
+        with patch("notion_agent.worker.datetime", wraps=datetime) as clock:
+            clock.now.return_value = datetime.fromisoformat("2026-12-10T06:00:00+00:00")
+            await worker.scan()
+            old_run = self.assert_delivery_pending()
+            stale_copy = copy.deepcopy(old_run)
+            self.assertIn("结果待回写", value(self.notion.p, "运行摘要"))
+
+            # Scenario A: remote card already moved to another run -> old run enters hold without overwriting summary.
+            self.notion.update("page-1", status="执行中", run_id="remote-newer-run",
+                               summary="Claude Code 正在处理这个任务。")
+            writes_before = len(self.notion.writes)
+            clock.now.return_value = datetime.fromisoformat("2026-12-10T06:05:00+00:00")
+            stale_copy["delivery_attempts"] = 3
+            worker.sync_delivery_retry_summary(stale_copy, "2026-12-10T06:05:00+00:00")
+            self.assertEqual(len(self.notion.writes), writes_before)
+            self.assertEqual(value(self.notion.p, "运行摘要"), "Claude Code 正在处理这个任务。")
+            worker.try_deliver(self.store.get(old_run["id"]))
+            self.assertEqual(self.store.get(old_run["id"])["phase"], "hold")
+            self.assertEqual(value(self.notion.p, "运行摘要"), "Claude Code 正在处理这个任务。")
+
+            # Scenario B: resolve old run, start a fresh local run -> stale old run cannot overwrite new run's summary.
+            resolved = self.store.get(old_run["id"])
+            resolved.update(phase="complete", resolution="人工确认结束")
+            self.store.put(resolved)
+            self.notion.update("page-1", status="待办", run_id=old_run["id"], summary="")
+
+            started, release = asyncio.Event(), asyncio.Event()
+
+            async def paused_runner(config, run, store):
+                run["phase"] = "running"
+                started.set()
+                await release.wait()
+                await self.fake_runner(config, run, store)
+
+            worker.runner = paused_runner
+            clock.now.return_value = datetime.fromisoformat("2026-12-10T06:10:00+00:00")
+            await worker.scan(background=True)
+            await started.wait()
+            new_run, job = next(iter(worker.jobs.values()))
+            try:
+                self.assertEqual(value(self.notion.p, "运行摘要"), "Codex 正在处理这个任务。")
+                writes_before = len(self.notion.writes)
+                stale_copy["delivery_attempts"] = 5
+                worker.sync_delivery_retry_summary(stale_copy, "2026-12-10T06:12:00+00:00")
+                self.assertEqual(len(self.notion.writes), writes_before)
+                self.assertEqual(value(self.notion.p, "运行摘要"), "Codex 正在处理这个任务。")
+            finally:
+                release.set()
+                await job
+
+        self.assertEqual(value(self.notion.p, "状态"), "待我验收")
+        self.assertEqual(value(self.notion.p, "运行摘要"), "已完成，等你验收。")
+
+    async def test_progress_write_failure_records_locally_and_clears_on_recovery(self):
+        started, release = asyncio.Event(), asyncio.Event()
+
+        async def runner(config, run, store):
+            run["phase"] = "running"
+            started.set()
+            await release.wait()
+            await self.fake_runner(config, run, store)
+
+        worker = self.worker()
+        worker.runner = runner
+        await worker.scan(background=True)
+        await started.wait()
+        run, job = next(iter(worker.jobs.values()))
+        original_update = self.notion.update
+        fail_update = [True]
+
+        def flaky_update(page_id, status=None, run_id=None, summary=None):
+            if fail_update[0]:
+                raise NotionError("Notion PATCH pages/page-1: HTTP 502")
+            return original_update(page_id, status=status, run_id=run_id, summary=summary)
+
+        try:
+            report = {"type": "notion_progress", "percent": 50, "remaining_minutes": 4, "stage": "正在回归验证"}
+            event = {"type": "item.completed", "item": {"type": "agent_message", "text": json.dumps(report)}}
+            with (Path(run["run_dir"]) / "events.jsonl").open("a") as stream:
+                stream.write(json.dumps(event) + "\n")
+            self.notion.update = flaky_update
+            worker.flush_progress()
+            saved = self.store.get(run["id"])
+            self.assertEqual(saved["progress_retry"]["stage"], "进度回写")
+            self.assertEqual(saved["progress_retry"]["attempts"], 1)
+
+            fail_update[0] = False
+            worker.flush_progress()
+            self.assertEqual(value(self.notion.p, "运行摘要"), "█████░░░░░ 50% · 正在回归验证 · 约剩 4 分钟")
+            self.assertNotIn("progress_retry", self.store.get(run["id"]))
+        finally:
+            self.notion.update = original_update
+            release.set()
+            await job
 
 
 class UnitTests(unittest.TestCase):
@@ -3090,6 +3526,46 @@ class UnitTests(unittest.TestCase):
             self.assertNotIn("NOTION_TOKEN", env)
             self.assertNotIn("CODEX_THREAD_ID", env)
             self.assertNotIn("CLAUDECODE", env)
+
+    def test_retry_and_wait_summary_formatting(self):
+        from notion_agent.progress import (
+            format_claim_retry_summary,
+            format_claim_summary,
+            format_delivery_retry_summary,
+            format_final_summary,
+            format_wait_duration,
+        )
+        self.assertEqual(format_wait_duration(0), "不足 1 分钟")
+        self.assertEqual(format_wait_duration(59.9), "不足 1 分钟")
+        self.assertEqual(format_wait_duration(240), "4 分钟")
+        self.assertEqual(format_wait_duration(1560), "26 分钟")
+        self.assertEqual(format_wait_duration(3600), "1 小时")
+        self.assertEqual(format_wait_duration(3900), "1 小时 5 分钟")
+        self.assertEqual(format_claim_retry_summary(2, 180), "等待接单 · 已重试 2 次 · 等待 3 分钟")
+        self.assertEqual(format_claim_retry_summary(1, 20), "等待接单 · 已重试 1 次 · 等待不足 1 分钟")
+        self.assertEqual(format_claim_summary({"agent": "Codex", "claim_wait_seconds": 30}), "Codex 正在处理这个任务。")
+        self.assertEqual(format_claim_summary({"agent": "Codex", "claim_wait_seconds": 1560}),
+                         "Codex 正在处理这个任务 · 接单等待 26 分钟")
+        self.assertEqual(format_claim_summary({"agent": "Codex", "claim_wait_seconds": 25, "claim_retry_attempts": 2}),
+                         "Codex 正在处理这个任务 · 接单等待不足 1 分钟（接单重试 2 次）")
+        self.assertEqual(
+            format_delivery_retry_summary({
+                "delivery_attempts": 3,
+                "delivery_first_failed_at": "2026-12-10T04:01:00+00:00",
+                "delivery_retry_stage": "结果待回写",
+            }, "2026-12-10T04:05:00+00:00"),
+            "结果待回写 · 已重试 3 次 · 等待 4 分钟",
+        )
+        self.assertEqual(format_final_summary({"target_status": "待我验收"}), "已完成，等你验收。")
+        self.assertEqual(
+            format_final_summary({
+                "target_status": "需处理",
+                "claim_wait_seconds": 1560,
+                "delivery_attempts": 3,
+                "delivery_first_failed_at": "2026-12-10T04:01:00+00:00",
+            }, "2026-12-10T04:05:00+00:00"),
+            "任务需要你处理，请查看回复 · 接单等待 26 分钟 · 结果回写重试 3 次（等待 4 分钟）",
+        )
 
 
 if __name__ == "__main__":

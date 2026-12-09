@@ -79,6 +79,13 @@ class Store:
             "block_id TEXT PRIMARY KEY, last_edited_time TEXT NOT NULL, "
             "sha256 TEXT NOT NULL, updated_at TEXT NOT NULL)"
         )
+        self.db.execute(
+            "CREATE TABLE IF NOT EXISTS network_retries ("
+            "scope TEXT NOT NULL, target_id TEXT NOT NULL, stage TEXT NOT NULL, "
+            "attempts INTEGER NOT NULL DEFAULT 0, first_failed_at TEXT NOT NULL, "
+            "last_failed_at TEXT NOT NULL, last_error TEXT NOT NULL DEFAULT '', "
+            "data TEXT NOT NULL DEFAULT '{}', PRIMARY KEY(scope, target_id))"
+        )
         self.db.commit()
 
     @property
@@ -162,7 +169,7 @@ class Store:
         operations.extend(item.get("notice", {}) for item in self.steers(page_id))
         return {op["comment_id"] for op in operations if op.get("comment_id")}
 
-    def put(self, run, stats=(), *, claim_notice=False):
+    def put(self, run, stats=(), *, claim_notice=False, clear_card_retry=False):
         with self.db:
             for trigger in run_triggers(run):
                 self.db.execute("INSERT OR IGNORE INTO comment_triggers VALUES (?,?,?,?)",
@@ -171,6 +178,8 @@ class Store:
                                 (run["page_id"], trigger["id"], run["agent"]))
             self.db.execute("INSERT INTO runs VALUES(?,?,?,?) ON CONFLICT(id) DO UPDATE SET phase=excluded.phase, data=excluded.data",
                             (run["id"], run["page_id"], run["phase"], json.dumps(run, ensure_ascii=False)))
+            if clear_card_retry:
+                self.db.execute("DELETE FROM network_retries WHERE scope='card' AND target_id=?", (run["page_id"],))
             if claim_notice:
                 self.db.execute("INSERT OR IGNORE INTO claim_notice_outbox VALUES (?, '')", (run["id"],))
             # Queue statistics in the same transaction as the run state they describe.
@@ -260,3 +269,117 @@ class Store:
         with self.db:
             self.db.execute("DELETE FROM image_cache_blocks WHERE sha256=?", (sha256,))
             self.db.execute("DELETE FROM image_cache_blobs WHERE sha256=?", (sha256,))
+
+    def record_network_retry(self, scope: str, target_id: str, stage: str, error: str, failed_at: str, *,
+                             data=None, reset_if_inactive: bool = False):
+        def earlier_iso(first, second):
+            try:
+                first_dt = datetime.fromisoformat(first.replace("Z", "+00:00"))
+                second_dt = datetime.fromisoformat(second.replace("Z", "+00:00"))
+                return first if first_dt <= second_dt else second
+            except (AttributeError, TypeError, ValueError):
+                return first or second
+
+        with self.db:
+            row = self.db.execute(
+                "SELECT attempts, first_failed_at, data FROM network_retries WHERE scope=? AND target_id=?",
+                (scope, target_id),
+            ).fetchone()
+            existing_data = json.loads(row[2]) if row else {}
+            if row and (not reset_if_inactive or existing_data.get("active", True)):
+                attempts = row[0] + 1
+                first_failed_at = row[1]
+            else:
+                attempts = 1
+                first_failed_at = failed_at
+                existing_data = {}
+            incoming = dict(data or {})
+            merged = {**existing_data, **incoming}
+            if existing_data.get("known_pending"):
+                merged["known_pending"] = True
+                if not incoming.get("known_pending") and existing_data.get("source"):
+                    merged["source"] = existing_data["source"]
+            old_trigger = existing_data.get("trigger_created_at")
+            new_trigger = incoming.get("trigger_created_at")
+            if old_trigger and new_trigger:
+                merged["trigger_created_at"] = earlier_iso(old_trigger, new_trigger)
+            elif old_trigger:
+                merged["trigger_created_at"] = old_trigger
+            self.db.execute(
+                "INSERT INTO network_retries VALUES (?,?,?,?,?,?,?,?) "
+                "ON CONFLICT(scope, target_id) DO UPDATE SET stage=excluded.stage, attempts=excluded.attempts, "
+                "first_failed_at=excluded.first_failed_at, last_failed_at=excluded.last_failed_at, "
+                "last_error=excluded.last_error, data=excluded.data",
+                (scope, target_id, stage, attempts, first_failed_at, failed_at, error,
+                 json.dumps(merged, ensure_ascii=False)),
+            )
+            return {
+                "scope": scope, "target_id": target_id, "stage": stage, "attempts": attempts,
+                "first_failed_at": first_failed_at, "last_failed_at": failed_at,
+                "last_error": error, "data": merged,
+            }
+
+    def update_network_retry_data(self, scope: str, target_id: str, **updates):
+        with self.db:
+            row = self.db.execute(
+                "SELECT data FROM network_retries WHERE scope=? AND target_id=?",
+                (scope, target_id),
+            ).fetchone()
+            if not row:
+                return
+            merged = {**json.loads(row[0]), **updates}
+            self.db.execute(
+                "UPDATE network_retries SET data=? WHERE scope=? AND target_id=?",
+                (json.dumps(merged, ensure_ascii=False), scope, target_id),
+            )
+
+    def recover_network_retry(self, scope: str, target_id: str, recovered_at: str):
+        with self.db:
+            row = self.db.execute(
+                "SELECT data FROM network_retries WHERE scope=? AND target_id=?",
+                (scope, target_id),
+            ).fetchone()
+            if not row:
+                return
+            data = json.loads(row[0])
+            if not data.get("active", True):
+                return
+            data["active"] = False
+            data["recovered_at"] = recovered_at
+            self.db.execute(
+                "UPDATE network_retries SET data=? WHERE scope=? AND target_id=?",
+                (json.dumps(data, ensure_ascii=False), scope, target_id),
+            )
+
+    def clear_network_retry(self, scope: str, target_id: str):
+        with self.db:
+            self.db.execute("DELETE FROM network_retries WHERE scope=? AND target_id=?", (scope, target_id))
+
+    def get_network_retry(self, scope: str, target_id: str):
+        columns = ("scope", "target_id", "stage", "attempts", "first_failed_at", "last_failed_at", "last_error", "data")
+        row = self.db.execute(
+            "SELECT " + ", ".join(columns) + " FROM network_retries WHERE scope=? AND target_id=?",
+            (scope, target_id),
+        ).fetchone()
+        if not row:
+            return None
+        item = dict(zip(columns, row))
+        item["data"] = json.loads(item["data"])
+        return item
+
+    def network_retries(self, scope=None, *, active_only: bool = False):
+        columns = ("scope", "target_id", "stage", "attempts", "first_failed_at", "last_failed_at", "last_error", "data")
+        sql = "SELECT " + ", ".join(columns) + " FROM network_retries"
+        args = []
+        if scope is not None:
+            sql += " WHERE scope=?"
+            args.append(scope)
+        sql += " ORDER BY rowid"
+        items = []
+        for row in self.db.execute(sql, args):
+            item = dict(zip(columns, row))
+            item["data"] = json.loads(item["data"])
+            if active_only and not item["data"].get("active", True):
+                continue
+            items.append(item)
+        return items
