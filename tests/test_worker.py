@@ -1787,10 +1787,209 @@ print(json.dumps({"type": "result", "subtype": "success", "session_id": "claude-
         self.assertFalse(self.notion.timing_writes)
 
     async def test_context_excludes_later_pending_comments(self):
-        self.incoming("@codex 第一个请求")
-        self.incoming("@codex 第二个请求", "human-2")
+        self.config.agents["Claude Code"]["command"] = "/usr/bin/true"
+        self.incoming("@codex 第一个请求", "human-1", created="2099-01-01T00:01:00Z")
+        self.incoming("@claude 第二个请求", "human-2", created="2099-01-01T00:02:00Z")
+        self.incoming("@codex 第三个请求", "human-3", created="2099-01-01T00:03:00Z")
         await self.worker().scan()
-        self.assertNotIn("第二个请求", prompt_for(self.store.all()[0]))
+        prompt = prompt_for(self.store.all()[0])
+        self.assertIn("第一个请求", prompt)
+        self.assertNotIn("第二个请求", prompt)
+        self.assertNotIn("第三个请求", prompt)
+
+    async def test_backlog_same_agent_comments_merge_in_order_and_survive_restart_and_retry(self):
+        self.config.agents["Claude Code"]["command"] = "/usr/bin/true"
+        self.notion.update("page-1", status="草稿")
+        self.incoming("@claude 写文档大纲，包含背景与目标", "c-1114", created="2099-01-01T11:14:00Z")
+        self.incoming("补充背景材料：目标读者是研发团队", "c-1120", created="2099-01-01T11:20:00Z")
+        self.incoming("@claude 再加一节风险与里程碑", "c-1125", created="2099-01-01T11:25:00Z")
+        self.notion.fail_delivery_once = True
+
+        await self.worker().scan()
+        self.assertEqual(self.calls, 1)
+        run, = self.store.history("page-1")
+        self.assertEqual(run["agent"], "Claude Code")
+        self.assertEqual(run["phase"], "delivering")
+        self.assertEqual(run["trigger"]["id"], "c-1114")
+        self.assertEqual([item["id"] for item in run["supplements"]], ["c-1125"])
+        prompt = (Path(run["run_dir"]) / "prompt.txt").read_text()
+        self.assertEqual(prompt.count("@claude 写文档大纲，包含背景与目标"), 1)
+        self.assertEqual(prompt.count("@claude 再加一节风险与里程碑"), 1)
+        self.assertLess(prompt.index("@claude 写文档大纲，包含背景与目标"), prompt.index("@claude 再加一节风险与里程碑"))
+        self.assertIn("补充背景材料：目标读者是研发团队", prompt)
+        self.assertTrue(self.store.triggered("page-1", "c-1114", "Claude Code"))
+        self.assertTrue(self.store.triggered("page-1", "c-1125", "Claude Code"))
+
+        # Retry delivery after restart must not re-run either claimed comment.
+        self.restart()
+        await self.worker().scan()
+        self.assertEqual(self.calls, 1)
+        self.assertEqual(self.store.latest("page-1")["phase"], "complete")
+        self.assertEqual(value(self.notion.p, "状态"), "待我验收")
+
+        self.restart()
+        await self.worker().scan()
+        self.assertEqual(self.calls, 1)
+
+    async def test_backlog_interleaved_codex_queues_independently_and_preserves_order(self):
+        self.config.agents["Claude Code"]["command"] = "/usr/bin/true"
+        self.notion.update("page-1", status="草稿")
+        self.incoming("@claude 第一步：起草方案", "c-1", created="2099-01-01T11:14:00Z")
+        self.incoming("@codex 独立审查方案", "c-2", created="2099-01-01T11:20:00Z")
+        self.incoming("@claude 第二步：按审查补充", "c-3", created="2099-01-01T11:25:00Z")
+
+        await self.worker().scan()
+        await self.worker().scan()
+        await self.worker().scan()
+        self.restart()
+        await self.worker().scan()
+
+        runs = self.store.history("page-1")
+        self.assertEqual(self.calls, 3)
+        self.assertEqual([r["agent"] for r in runs], ["Claude Code", "Codex", "Claude Code"])
+        self.assertEqual([r["trigger"]["id"] for r in runs], ["c-1", "c-2", "c-3"])
+        self.assertNotIn("supplements", runs[0])
+        self.assertEqual(runs[2]["resume_session_id"], runs[0]["session_id"])
+
+    async def test_backlog_multi_target_comment_accounts_per_agent(self):
+        self.config.agents["Claude Code"]["command"] = "/usr/bin/true"
+        self.notion.update("page-1", status="草稿")
+        self.incoming("@claude 写初稿", "c-1", created="2099-01-01T11:14:00Z")
+        self.incoming("@claude @codex 补风险节并由 codex 复核", "c-2", created="2099-01-01T11:25:00Z")
+
+        await self.worker().scan()
+        self.assertEqual(self.calls, 1)
+        claude_run, = self.store.history("page-1")
+        self.assertEqual(claude_run["agent"], "Claude Code")
+        self.assertEqual(claude_run["trigger"]["id"], "c-1")
+        self.assertEqual([item["id"] for item in claude_run["supplements"]], ["c-2"])
+        self.assertTrue(self.store.triggered("page-1", "c-1", "Claude Code"))
+        self.assertTrue(self.store.triggered("page-1", "c-2", "Claude Code"))
+        self.assertFalse(self.store.triggered("page-1", "c-2", "Codex"))
+
+        self.restart()
+        await self.worker().scan()
+        self.assertEqual(self.calls, 2)
+        codex_run = self.store.latest("page-1")
+        self.assertEqual(codex_run["agent"], "Codex")
+        self.assertEqual(codex_run["trigger"]["id"], "c-2")
+        self.assertNotIn("supplements", codex_run)
+        self.assertTrue(self.store.triggered("page-1", "c-2", "Codex"))
+
+        # Reverse order: @codex @claude followed by @claude merges both Claude dispatches after Codex runs.
+        self.incoming("@codex @claude 双目标任务", "c-3", created="2099-01-01T11:30:00Z")
+        self.incoming("@claude 追加细节要求", "c-4", created="2099-01-01T11:35:00Z")
+        await self.worker().scan()
+        self.assertEqual(self.calls, 3)
+        self.assertEqual(self.store.latest("page-1")["agent"], "Codex")
+        self.assertEqual(self.store.latest("page-1")["trigger"]["id"], "c-3")
+
+        self.restart()
+        await self.worker().scan()
+        self.assertEqual(self.calls, 4)
+        merged_claude = self.store.latest("page-1")
+        self.assertEqual(merged_claude["agent"], "Claude Code")
+        self.assertEqual(merged_claude["trigger"]["id"], "c-3")
+        self.assertEqual([item["id"] for item in merged_claude["supplements"]], ["c-4"])
+        self.assertEqual(merged_claude["resume_session_id"], claude_run["session_id"])
+
+        self.restart()
+        await self.worker().scan()
+        self.assertEqual(self.calls, 4)
+
+    async def test_backlog_merge_with_codex_live_steer_and_restart(self):
+        self.config.agents["Claude Code"]["command"] = "/usr/bin/true"
+        self.config.max_parallel_projects = 1
+        self.notion.update("page-1", status="草稿")
+        self.store.db.execute("UPDATE metadata SET value=? WHERE key='comments_since'", ("2026-12-09T11:00:00+00:00",))
+        self.store.db.commit()
+        self.incoming("@claude 主指令：整理文档大纲", "c-1114", created="2026-12-09T11:14:00.000Z")
+        self.incoming("@claude 接单前补充：加上验收清单", "c-1125", created="2026-12-09T11:25:00.000Z")
+        self.incoming("@codex 稍后独立检查目录结构", "c-1130", created="2026-12-09T11:30:00.000Z")
+
+        worker = self.worker()
+        started, release = asyncio.Event(), asyncio.Event()
+        offers = []
+
+        class Turn:
+            def offer(self, text, before_send, resolve):
+                before_send(1)
+                offers.append(text)
+                resolve("steered")
+                return "sending"
+
+        async def runner(config, run, store):
+            run.update(live_steer=True, phase="running", started_at="2026-12-09T11:40:15+00:00")
+            store.put(run)
+            worker.turns[run["id"]] = Turn()
+            started.set()
+            await release.wait()
+            await self.fake_runner(config, run, store)
+
+        worker.runner = runner
+        await worker.scan(background=True)
+        await started.wait()
+
+        claude_run = self.store.latest("page-1")
+        self.assertEqual(claude_run["agent"], "Claude Code")
+        self.assertEqual(claude_run["trigger"]["id"], "c-1114")
+        self.assertEqual([item["id"] for item in claude_run["supplements"]], ["c-1125"])
+        prompt = (Path(claude_run["run_dir"]) / "prompt.txt").read_text()
+        self.assertLess(prompt.index("@claude 主指令：整理文档大纲"), prompt.index("@claude 接单前补充：加上验收清单"))
+
+        # New @claude comment arriving after claim still steers the live turn.
+        self.incoming("@claude 开工后实时补充：补齐边界条件", "c-1140", created="2026-12-09T11:40:00.000Z")
+        await worker.scan(background=True)
+        await worker.scan(background=True)
+        self.assertEqual(offers, ["@claude 开工后实时补充：补齐边界条件"])
+        self.assertEqual([(item["comment"]["id"], item["status"]) for item in self.store.steers()], [("c-1140", "steered")])
+        self.assertEqual(sum("补充已送入当前轮" in text for text in self.notion.comments.values()), 1)
+
+        job = next(iter(worker.jobs.values()))[1]
+        release.set()
+        await job
+        self.assertEqual(self.calls, 1)
+
+        # After restart, Codex still runs independently while neither merged Claude comment nor steered comment replays.
+        self.restart()
+        await self.worker().scan()
+        self.assertEqual(self.calls, 2)
+        codex_run = self.store.latest("page-1")
+        self.assertEqual(codex_run["agent"], "Codex")
+        self.assertEqual(codex_run["trigger"]["id"], "c-1130")
+
+        self.restart()
+        await self.worker().scan()
+        self.assertEqual(self.calls, 2)
+
+    async def test_backlog_followup_steers_merge_and_send_claimed_notices(self):
+        self.config.agents["Claude Code"]["command"] = "/usr/bin/true"
+        self.notion.update("page-1", status="草稿")
+        self.incoming("@claude 首轮任务", "c-0", created="2026-12-09T11:00:00.000Z")
+        self.store.db.execute("UPDATE metadata SET value=? WHERE key='comments_since'", ("2026-12-09T10:59:00+00:00",))
+        self.store.db.commit()
+        await self.worker().scan()
+        source = self.store.latest("page-1")
+        during = datetime.fromisoformat(source["started_at"]).replace(second=0, microsecond=0).isoformat()
+        after = "2099-01-01T12:00:00Z"
+        self.incoming("@claude 运行中漏掉的补充", "c-late-1", created=during)
+        self.incoming("@claude 结束后追加的补充", "c-after-2", created=after)
+
+        self.restart()
+        await self.worker().scan()
+        self.assertEqual(self.calls, 2)
+        continued = self.store.latest("page-1")
+        self.assertEqual(continued["resume_session_id"], source["session_id"])
+        self.assertEqual(continued["trigger"]["id"], "c-late-1")
+        self.assertEqual([item["id"] for item in continued["supplements"]], ["c-after-2"])
+        prompt = (Path(continued["run_dir"]) / "prompt.txt").read_text()
+        self.assertLess(prompt.index("@claude 运行中漏掉的补充"), prompt.index("@claude 结束后追加的补充"))
+        self.assertEqual(self.store.steers()[0]["status"], "claimed")
+        self.assertEqual(sum("已交给原会话的续聊任务" in text for text in self.notion.comments.values()), 1)
+
+        self.restart()
+        await self.worker().scan()
+        self.assertEqual(self.calls, 2)
 
     async def test_auxiliary_project_move_holds_without_final_status_write(self):
         self.config.agents["Claude Code"]["command"] = "/usr/bin/true"

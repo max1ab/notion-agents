@@ -307,6 +307,31 @@ class TimelineWorkerTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(all(b["heading_4"]["is_toggleable"] for b in entries))
         self.assertEqual(self.notion.body("page-1"), "任务背景\n导出 CSV 并兼容 Excel。")
 
+    async def test_merged_backlog_comments_write_all_user_timeline_entries_once(self):
+        async def runner(config, run, store):
+            self.calls += 1
+            verdict = json.dumps({"task_outcome": "ready_for_review", "tests": "通过", "limitations": ""})
+            run.update(exit_code=0, protocol_success=True, session_id=f"{run['agent']}-{self.calls}",
+                       answer=f"{run['agent']} 第 {self.calls} 轮完成。\n" + verdict)
+
+        worker = Worker(self.config, self.notion, self.store, runner)
+        self.notion.update("page-1", status="草稿")
+        self.incoming("@claude 第一条大纲要求", id="c-1", created="2099-01-01T11:14:00Z")
+        self.incoming("@claude @codex 第二条补充并交由 codex 复核", id="c-2", created="2099-01-01T11:25:00Z")
+
+        await worker.scan()
+        self.assertEqual(self.calls, 1)
+        await worker.scan()
+        self.assertEqual(self.calls, 2)
+
+        entries = self.entries()
+        self.assertEqual([text_of(b["heading_4"]["rich_text"]) for b in entries],
+                         ["用户", "用户", "Claude Code", "Codex"])
+        self.assertIn("@claude 第一条大纲要求",
+                      text_of(self.notion.live_children(entries[0]["id"])[1]["paragraph"]["rich_text"]))
+        self.assertIn("@claude @codex 第二条补充并交由 codex 复核",
+                      text_of(self.notion.live_children(entries[1]["id"])[1]["paragraph"]["rich_text"]))
+
     async def test_automatic_handoff_has_no_user_entry(self):
         async def runner(config, run, store):
             self.calls += 1

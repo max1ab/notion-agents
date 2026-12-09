@@ -17,7 +17,7 @@ from .images import ImageCache, ImageError, image_capability_error, image_label
 from .notion import assignee, assignee_property, value, project_key, text_of, NotionError
 from .progress import ProgressStream, PROGRESS_MESSAGE
 from .runners import child_environment, execute, json_events, process_alive, parse_events
-from .store import updates_issue_status
+from .store import run_triggers, updates_issue_status
 
 log = logging.getLogger(__name__)
 
@@ -182,12 +182,22 @@ Notion issue：https://www.notion.so/{run['page_id'].replace('-', '')}
                    + action["sender"] + " 的交办或回传如下。以本轮要求为准。\n"
                    + text_of(run["trigger"]["rich_text"]) + "\n")
     elif run.get("trigger"):
+        supplements = run.get("supplements") or []
+        guidance = (
+            "原正文和历史回复是上下文，不要重新执行已完成的步骤。"
+            "本轮包含接单前连续发给你的多条用户评论：最早一条为主指令，后续按时间顺序为补充，请一并处理。\n"
+            if supplements else
+            "原正文和历史回复是上下文，不要重新执行已完成的步骤。本次执行以最新用户评论为准。\n"
+        )
         prompt += ("\n--- 评论续办 ---\n"
                    + ("你是本 issue 的主 Agent。\n" if run["primary"] else "你是被点名的 Agent，只完成本次评论要求并回复。\n")
                    + ("服务根据你的结果更新状态。\n" if updates_issue_status(run) else "服务在本轮发布你的回复。\n")
-                   + "原正文和历史回复是上下文，不要重新执行已完成的步骤。本次执行以最新用户评论为准。\n"
+                   + guidance
                    + "--- 相关历史（可能截断）---\n" + run.get("context", "")
-                   + "\n--- 本次用户评论 ---\n" + text_of(run["trigger"].get("rich_text", [])) + "\n")
+                   + ("\n--- 本次用户评论（主指令）---\n" if supplements else "\n--- 本次用户评论 ---\n")
+                   + text_of(run["trigger"].get("rich_text", [])) + "\n")
+        for index, supplement in enumerate(supplements, 1):
+            prompt += f"\n--- 接单前补充评论 {index} ---\n" + text_of(supplement.get("rich_text", [])) + "\n"
     return prompt
 
 
@@ -774,20 +784,20 @@ class Worker:
         log.info("评论交付 %s -> %s", run["id"], run["target_status"])
 
     def ensure_user_timeline_entry(self, run, section_id):
-        trigger = run.get("trigger")
-        if not trigger or run.get("automatic"):
+        if run.get("automatic"):
             return
-        key = f"timeline-user:{run['page_id']}:{trigger['id']}"
-        operation = self.store.metadata(key) or {}
-        if operation.get("written") or operation.get("block_id"):
-            return
-        ts = format_timeline_time(trigger.get("created_time") or run["started_at"])
-        meta = f"{ts} · 评论"
-        text = text_of(trigger.get("rich_text", [])).strip()
-        self.notion.append_timeline_entry(
-            section_id, "用户", meta, text, operation,
-            lambda: self.store.save_metadata(key, operation),
-        )
+        for trigger in run_triggers(run):
+            key = f"timeline-user:{run['page_id']}:{trigger['id']}"
+            operation = self.store.metadata(key) or {}
+            if operation.get("written") or operation.get("block_id"):
+                continue
+            ts = format_timeline_time(trigger.get("created_time") or run["started_at"])
+            meta = f"{ts} · 评论"
+            text = text_of(trigger.get("rich_text", [])).strip()
+            self.notion.append_timeline_entry(
+                section_id, "用户", meta, text, operation,
+                lambda key=key, operation=operation: self.store.save_metadata(key, operation),
+            )
 
     def deliver_timeline(self, run):
         claim = run.get("comment_operations", {}).get("claim")
@@ -840,8 +850,8 @@ class Worker:
             return
         self.notion.update(page["id"], status="草稿", summary="未接单：" + reason)
 
-    async def accept(self, page, trigger=None, agent=None, comments=(), *, background=False, automatic=None, source=None,
-                     steer_source=None):
+    async def accept(self, page, trigger=None, agent=None, comments=(), *, supplements=(), background=False,
+                     automatic=None, source=None, steer_source=None):
         # Re-read full input immediately before local claim, no shell interpolation.
         self.refresh_projects()
         raw_page = self.notion.page(page["id"])
@@ -990,6 +1000,8 @@ class Worker:
                 run.update(trigger=trigger, agent=agent, agent_settings=self.config.agents[agent],
                            route_agent=snapshot["agent"], discussion_id=trigger.get("discussion_id"),
                            resume_session_id=previous_session)
+                if supplements:
+                    run["supplements"] = list(supplements)
             if trigger and not automatic:
                 run["context"] = ("\n\n".join(f"{r['agent']}：{readable_answer(r.get('answer', ''))}" for r in history)[-48000:]
                            + "\n\n可见评论：\n" + "\n".join(text_of(c.get("rich_text", [])) for c in comments)[-24000:])
@@ -1202,9 +1214,10 @@ class Worker:
             return
         known = {(item["comment"]["id"], item["agent"]): item for item in self.store.steers(page_id)}
         sent = self.store.sent_comment_ids(page_id)
+        trigger_ids = {t["id"] for t in run_triggers(run)}
         comments = await asyncio.to_thread(self.notion.list_comments, page_id)
         for comment in comments:
-            if (comment["id"] in sent or comment["id"] == run.get("trigger", {}).get("id") or
+            if (comment["id"] in sent or comment["id"] in trigger_ids or
                     self.store.triggered(page_id, comment["id"], agent)):
                 continue
             if not comment_during_run(comment, run, since):
@@ -1296,6 +1309,7 @@ class Worker:
         excluded = {key[0] for key, item in steers.items() if item["status"] in ("steered", "continued", "sending", "uncertain")}
         history = self.store.history(page["id"])
         visible = []
+        pending = []
         for comment in comments:
             if comment["id"] not in excluded:
                 visible.append(comment)
@@ -1309,6 +1323,7 @@ class Worker:
                 continue
             if comment["id"] not in visible_ids:
                 agents = [agent for agent in agents if (comment["id"], agent) in steers]
+            visible_count = len(visible)
             for agent in agents:
                 if self.store.triggered(page["id"], comment["id"], agent):
                     continue
@@ -1321,27 +1336,75 @@ class Worker:
                     continue
                 if (reason := self.candidate(page, agent)) in (WAITING, AGY_MAC_ONLY):
                     continue
-                try:
-                    if previous:
-                        item = {"page_id": page["id"], "agent": agent, "run_id": previous["id"],
-                                "comment": comment, "status": "followup"}
-                        self.store.put_steer(item)
-                    if item and not steer_resume_source(history, item["run_id"], agent):
-                        await self.steer_notice(item)
-                        continue
-                    if reason:
-                        self.comment_problem(page, comment, agent, reason)
-                        continue
-                    await self.accept(page, item["comment"] if item else comment, agent,
-                                      visible if comment["id"] in excluded else visible[:-1],
-                                      background=background, steer_source=item["run_id"] if item else None)
-                except ValueError as error:
-                    self.comment_problem(page, comment, agent, str(error))
-                if self.store.triggered(page["id"], comment["id"], agent):
-                    if item and not item.get("notice", {}).get("comment_id"):
-                        item["status"] = "claimed"
-                        await self.steer_notice(item)
-                    return True
+                pending.append({
+                    "comment": comment,
+                    "agent": agent,
+                    "item": item,
+                    "previous": previous,
+                    "reason": reason,
+                    "visible_count": visible_count,
+                })
+
+        def resolve_source(entry):
+            entry_agent = entry["agent"]
+            steer_run_id = (entry["item"]["run_id"] if entry["item"]
+                            else (entry["previous"]["id"] if entry["previous"] else None))
+            if steer_run_id is not None:
+                source = steer_resume_source(history, steer_run_id, entry_agent)
+                return ("unavailable", None) if source is None else ("session", source["id"])
+            normal = next((r for r in reversed(history) if r["agent"] == entry_agent and not no_session_created(r)), None)
+            return ("session", normal["id"] if normal else None)
+
+        index = 0
+        while index < len(pending):
+            entry = pending[index]
+            comment, agent, item, previous, reason = (
+                entry["comment"], entry["agent"], entry["item"], entry["previous"], entry["reason"]
+            )
+            if previous:
+                item = {"page_id": page["id"], "agent": agent, "run_id": previous["id"],
+                        "comment": comment, "status": "followup"}
+                self.store.put_steer(item)
+                entry["item"] = item
+            if item and not steer_resume_source(history, item["run_id"], agent):
+                await self.steer_notice(item)
+                index += 1
+                continue
+            if reason:
+                self.comment_problem(page, comment, agent, reason)
+                index += 1
+                continue
+            batch = [entry]
+            primary_source = resolve_source(entry)
+            while index + len(batch) < len(pending):
+                nxt = pending[index + len(batch)]
+                if nxt["agent"] != agent or nxt["reason"] or resolve_source(nxt) != primary_source:
+                    break
+                batch.append(nxt)
+            for extra in batch[1:]:
+                if extra["previous"]:
+                    extra_item = {"page_id": page["id"], "agent": agent, "run_id": extra["previous"]["id"],
+                                  "comment": extra["comment"], "status": "followup"}
+                    self.store.put_steer(extra_item)
+                    extra["item"] = extra_item
+            batch_comments = [e["item"]["comment"] if e["item"] else e["comment"] for e in batch]
+            batch_ids = {c["id"] for c in batch_comments}
+            context_comments = [c for c in visible[:batch[-1]["visible_count"]] if c["id"] not in batch_ids]
+            steer_source = next((e["item"]["run_id"] for e in batch if e["item"]), None)
+            try:
+                await self.accept(page, batch_comments[0], agent, context_comments,
+                                  supplements=batch_comments[1:], background=background,
+                                  steer_source=steer_source)
+            except ValueError as error:
+                self.comment_problem(page, batch_comments[0], agent, str(error))
+            if self.store.triggered(page["id"], batch_comments[0]["id"], agent):
+                for e in batch:
+                    e_item = e["item"]
+                    if e_item and not e_item.get("notice", {}).get("comment_id"):
+                        e_item["status"] = "claimed"
+                        await self.steer_notice(e_item)
+                return True
+            index += len(batch)
         return await self.scan_actions(page, background)
 
     async def scan_actions(self, page, background):
