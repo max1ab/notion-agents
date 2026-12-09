@@ -106,13 +106,13 @@ python3 -m notion_agent run
 - 按评论 ID 和 Agent 持久去重。若服务中断或协议未确认接收，保留不确定状态、不自动重投；先检查原轮结果，再决定是否新发评论。明确没进原轮的补充才能按原会话续聊。已进入原轮的补充不会作为后续评论指令再次送入。
 - 接单前记录已有开放评论的 ID，用来区分同一分钟的旧评论和新补充。如果拉取基线失败，则退回保守的时间比较，可能漏过开工同一分钟的补充。若 Agent 在创建会话前启动失败，只尝试续接同卡、同 Agent、同项目目录下可确认的原会话；找不到时会回执说明，不会反复重试。
 - 本机验证版本：Codex CLI `0.169.0`（App Server `turn/steer` 绑定线程与轮次）、Claude Code `2.1.308`（Agent SDK 兼容的 CLI 双向 `stream-json`，用结果中的消息 UUID 区分原轮与下一轮；首条结果后最多再等 30 秒确认，仍受全局超时限制）、agy `1.5.23`（`agy acp`）。可对任一 Agent 配置 `live_steer = false` 回退旧 CLI；`once` 不开实时扫描。Codex App Server 支持配置参数 `--sandbox`、`--model`、`-c`、功能开关及 `--strict-config`；其他旧 `exec` 专属参数需先迁移。
-- agy 只在 macOS 启用。ACP 保留沙箱和会话权限配置，请求人机交互的权限默认拒绝，不会代用户批准。本机 ACP 默认模型提示账号验证；使用已获授权的 `acp_model = "gemini-4-carbon-medium"` 实测通过。请在服务账号与实际项目路径下核对模型、代理及自定义权限规则。
+- agy 接单取决于本机 Agent 配置及 CLI 是否可执行。ACP 保留沙箱和会话权限配置，请求人机交互的权限默认拒绝。请在服务账号与实际项目路径下核对模型、代理及自定义权限规则。
 
 最终回答须包含完整结果和最后一行验收 JSON（提示词由服务生成）。进程退出码 0、CLI 协议成功、明确声明满足验收条件，才进入「待我验收」；否则「需处理」。Claude Code 和 agy 报告的工具权限拒绝也会阻止交付成功。AI 的声明是交付依据，成果质量和验收仍由用户判断。
 
-### 在 Mac 启用 agy
+### 启用 agy
 
-先以运行 launchd 服务的 macOS 用户登录 agy 并确认绝对路径。项目配置中的执行机器需与 `machine_id` 一致。保留现有项目关联和其他 Agent 配置，在 Mac 的 `config.toml` 加入以下配置。
+先用运行服务的账号登录 agy，确认 CLI 的绝对路径。项目配置中的执行机器需与 `machine_id` 一致。在该机器的 `config.toml` 加入以下配置。
 
 ```toml
 [agents.agy]
@@ -128,14 +128,13 @@ HTTPS_PROXY = "socks5://127.0.0.1:7890"
 # ask = ["command(npm publish)"]
 ```
 
-`proxy_env` 支持 `HTTP_PROXY`、`HTTPS_PROXY`、`ALL_PROXY`、`NO_PROXY` 及其小写写法。配置值只传给 agy 子进程。launchd 可直接启动绝对路径指定的 CLI，代理也由调度器注入，无需交互 shell 的代理函数。保持本机代理监听该地址。
+`proxy_env` 支持 `HTTP_PROXY`、`HTTPS_PROXY`、`ALL_PROXY`、`NO_PROXY` 及其小写写法。调度器启动绝对路径指定的 CLI，配置值只传给 agy 子进程。使用代理时填该机器实际可访问的地址。
 
 调度器在 ACP 中请求 `auto` 模式，并开启 `--sandbox`、在会话设置里关闭工作区外访问；`once` 或关闭实时功能时沿用 `--mode auto --sandbox` 的旧 CLI。可在 `permissions` 填写 `allow`、`ask` 和 `deny` 字符串数组。已检测到的权限拒绝会使该轮交付判为「需处理」，即使 CLI 退出码为 0。附属 Agent 会在评论说明失败。参考 [Antigravity ACP](https://antigravity.google/docs/ide/extensions/acp/)、[CLI 非交互模式](https://antigravity.google/docs/cli/headless/) 和 [权限规则](https://antigravity.google/docs/permissions/)。
 
-1. Mac 上的现有运行结束后，把已审阅的 worker 部署到 launchd 的工作目录。将上述 agy 配置加入服务的 `config.toml`，使用本机实际的 CLI 路径和代理端口。
-2. 沿用服务账号现有的 Notion 凭据配置，对部署目录运行 `python3 -m notion_agent doctor`。重启 `launchctl kickstart -k gui/$(id -u)/top.mclab.notion-agent`，确认服务运行且完成扫描。
-3. 在任务看板的「执行人」单选字段追加 `agy`。若启用了执行记录表，也可在其 `Agent` 单选字段追加 `agy`。保留现有选项。Linux 无需新增配置，Linux 项目的 agy 派单和 `@agy` 评论会被跳过。
-4. 用关联 Mac 项目的测试卡选择 `agy` 并置为「待办」，请它在终端运行 `pwd`。验收后在同一张卡评论 `@agy 请继续`，检查同一会话的回复。在隔离测试配置下用 `deny = ["command(pwd)"]` 验证权限拒绝回写「需处理」。
+1. 在部署目录运行 `python3 -m notion_agent doctor`，核对本机 agy 配置和 Notion 看板。
+2. 确认任务看板「执行人」和可选执行记录表的 `Agent` 字段包含 `agy`。
+3. 用关联到本机项目的测试卡派单，完成后在同一张卡评论 `@agy 请继续`，检查回复和会话是否正常。
 
 ## 按 Issue 禁用 Agent 记忆
 

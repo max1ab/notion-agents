@@ -9,7 +9,6 @@ import subprocess
 from pathlib import Path
 
 from . import agy
-from .config import agent_supported
 from .images import ImageError, image_capability_error
 from .live import LiveTurn
 
@@ -158,8 +157,6 @@ async def execute(config, run, store, *, register_turn=None):
     run_dir = Path(run["run_dir"])
     agent = run["agent"]
     settings = run["agent_settings"]
-    if not agent_supported(agent):
-        raise ValueError("agy 仅在 macOS 启用")
     prompt = (run_dir / "prompt.txt").read_text()
     images = run.get("images") or []
     if images and not register_turn:

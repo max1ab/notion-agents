@@ -31,7 +31,7 @@ memory_mcp_servers = []
 command = "/opt/homebrew/bin/claude"
 args = ["--permission-mode", "dontAsk"]
 
-# 仅在 macOS 的本机配置中取消注释；部署前保持关闭。
+# 在已安装 agy 的机器上按需启用，填写本机 CLI 的绝对路径。
 # [agents.agy]
 # command = "/Users/your-user/.local/bin/agy"
 # enabled = true

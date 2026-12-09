@@ -531,8 +531,7 @@ class WorkerImageTests(unittest.IsolatedAsyncioTestCase):
         ])
         self.notion.downloads["https://s3.example/agy"] = PNG_A
         worker = Worker(self.config, self.notion, self.store, execute)
-        with patch("notion_agent.worker.agent_supported", return_value=True), \
-             patch("notion_agent.agy.acp_supports_images", return_value=(False, "本机 agy ACP 未声明图片输入能力")):
+        with patch("notion_agent.agy.acp_supports_images", return_value=(False, "本机 agy ACP 未声明图片输入能力")):
             await worker.scan()
         self.assertEqual(value(self.notion.p, "状态"), "草稿")
         summary = value(self.notion.p, "运行摘要")

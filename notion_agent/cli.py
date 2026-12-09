@@ -11,7 +11,7 @@ import sys
 import tomllib
 from pathlib import Path
 
-from .config import agent_supported, initial, load, save
+from .config import initial, load, save
 from .explain import parse_share_url, run_explain
 from .notion import Notion
 from .runners import process_alive
@@ -157,8 +157,6 @@ def run(args):
         if not config.projects_data_source_id:
             print("本地项目：" + (", ".join(config.projects) or "尚无"))
         for name, settings in config.agents.items():
-            if not agent_supported(name):
-                continue
             available = os.access(settings["command"], os.X_OK)
             print(f"{name}：{'CLI 可用' if available else 'CLI 不存在'} ({settings['command']})")
             failed |= not available

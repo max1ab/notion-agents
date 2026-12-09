@@ -12,7 +12,7 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 from . import agy, workspace
-from .config import AGENT_NAMES, agent_supported, load
+from .config import AGENT_NAMES, load
 from .images import ImageCache, ImageError, image_capability_error, image_label
 from .notion import assignee, assignee_property, value, project_key, text_of, NotionError
 from .progress import (
@@ -34,7 +34,6 @@ log = logging.getLogger(__name__)
 # A sealed run waiting for reconciliation blocks only its own issue, silently.
 WAITING = "存在未结束的本地运行，等待对账"
 MANUAL = "未指定自动执行的 Agent"
-AGY_MAC_ONLY = "agy 仅在 macOS 启用"
 AGENT_ALIASES = {"codex": "Codex", "claude": "Claude Code", "claude code": "Claude Code", "agy": "agy"}
 AGENT_ALIAS_PATTERN = r"codex|claude(?:[ \t]+code)?|agy"
 
@@ -429,8 +428,6 @@ class Worker:
         agent = trigger_agent or assignee(page)
         if not trigger_agent and agent not in AGENT_NAMES:
             return MANUAL
-        if not agent_supported(agent):
-            return AGY_MAC_ONLY
         if agent not in c.agents or not c.agents[agent].get("enabled", True):
             return "Agent 未启用"
         if agent == "agy" and checked(page, "禁用记忆"):
@@ -527,8 +524,7 @@ class Worker:
             elif run.get("error") and run.get("answer"):
                 answer = "这次执行中断了，以下是已保存的回复，尚需核对：\n\n" + answer
             succeeded = run.get("exit_code") == 0 and run.get("protocol_success") and not run.get("error")
-            run["actions"] = [action for action in delegation_request(run, final_reply)
-                              if agent_supported(action["agent"])] if succeeded else []
+            run["actions"] = delegation_request(run, final_reply) if succeeded else []
             automatic = run.get("automatic")
             if run.get("delivery_format") == "conversation":
                 if automatic:
@@ -1002,7 +998,7 @@ class Worker:
             else:
                 self.reject(page, reason)
         reason = self.candidate(page, agent)
-        if reason in (WAITING, MANUAL, AGY_MAC_ONLY):
+        if reason in (WAITING, MANUAL):
             return
         if reason:
             decline(reason)
@@ -1202,7 +1198,7 @@ class Worker:
             (run_dir / "project-instructions.txt").write_text(run["project_settings"].get("instructions", ""))
             (run_dir / "workspace-guide.txt").write_text(run["workspace_guide"]["content"])
             agy_settings = config.agents.get("agy")
-            agy_enabled = bool(agent_supported("agy") and agy_settings and agy_settings.get("enabled", True))
+            agy_enabled = bool(agy_settings and agy_settings.get("enabled", True))
             (run_dir / "prompt.txt").write_text(prompt_for(run, agy_enabled=agy_enabled))
             self.store.put(run)
             prelaunch_step = "准备启动 Agent CLI"
@@ -1337,7 +1333,7 @@ class Worker:
             if reason == WAITING:
                 log.info("任务 %s 等待本地运行对账，本轮跳过", page["id"])
                 continue
-            if reason in (MANUAL, AGY_MAC_ONLY):
+            if reason == MANUAL:
                 continue
             claimed = len(self.store.history(page["id"]))
             try:
@@ -1535,7 +1531,7 @@ class Worker:
                                                   and run.get("ended_at") and comment_during_run(comment, run, since)), None)
                 if not item and not previous and created < since:
                     continue
-                if (reason := self.candidate(page, agent)) in (WAITING, AGY_MAC_ONLY):
+                if (reason := self.candidate(page, agent)) == WAITING:
                     continue
                 pending.append({
                     "comment": comment,

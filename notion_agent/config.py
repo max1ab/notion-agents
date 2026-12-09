@@ -10,16 +10,11 @@ import stat
 import tomllib
 from dataclasses import dataclass
 from pathlib import Path
-from sys import platform
 
 
 AGENT_NAMES = ("Codex", "Claude Code", "agy")
 PROXY_VARIABLES = {"HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "NO_PROXY"}
 PROXY_VARIABLES |= {key.lower() for key in PROXY_VARIABLES}
-
-
-def agent_supported(name):
-    return name != "agy" or platform == "darwin"
 
 
 def validate_agy(agent):

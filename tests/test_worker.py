@@ -389,8 +389,7 @@ class WorkerTests(unittest.IsolatedAsyncioTestCase):
 
         worker = self.worker()
         worker.runner = runner
-        with patch("notion_agent.config.platform", "darwin"):
-            await worker.scan(background=True)
+        await worker.scan(background=True)
         await started.wait()
         run, job = next(iter(worker.jobs.values()))
         try:
@@ -422,7 +421,7 @@ class WorkerTests(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn("notion_progress", run["timeline_answer"])
         self.assertNotIn(run["id"], worker.progress_streams)
 
-    async def test_agy_mac_assignment_and_comment_resume_through_runner(self):
+    async def test_agy_assignment_and_comment_resume_through_runner(self):
         self.notion.p["properties"]["执行人"] = {"type": "select", "select": {"name": "agy"}}
         self.relation_project()
         self.notion.body_text = "测试任务正文"
@@ -464,7 +463,7 @@ print(json.dumps({"event": "result", "result": {"status": "SUCCESS", "conversati
 """)
         script.chmod(0o700)
         worker = Worker(self.config, self.notion, self.store)
-        with patch("notion_agent.config.platform", "darwin"), patch.dict(os.environ, {"NOTION_TOKEN": "board-token"}):
+        with patch.dict(os.environ, {"NOTION_TOKEN": "board-token"}):
             await worker.scan()
             self.assertEqual(value(self.notion.p, "状态"), "待我验收")
             self.incoming("@AGY 继续验证")
@@ -492,8 +491,7 @@ print(json.dumps({"event": "result", "result": {"status": "SUCCESS", "conversati
             path.write_text("\n".join(map(json.dumps, events)))
             run.update(exit_code=0, **parse_events(path, "agy"))
 
-        with patch("notion_agent.config.platform", "darwin"):
-            await Worker(self.config, self.notion, self.store, denied_runner).scan()
+        await Worker(self.config, self.notion, self.store, denied_runner).scan()
         self.assertEqual(value(self.notion.p, "状态"), "需处理")
         self.assertTrue(self.store.all()[0]["permission_denied"])
         self.assertIn("权限被拒绝或跳过", self.notion.timeline_text())
@@ -507,29 +505,37 @@ print(json.dumps({"event": "result", "result": {"status": "SUCCESS", "conversati
                 run["session_id"] = "unexpected-session"
 
         worker = Worker(self.config, self.notion, self.store, runner)
-        with patch("notion_agent.config.platform", "darwin"):
-            await worker.scan()
-            self.incoming("@agy 继续")
-            await worker.scan()
-            self.assertEqual(value(self.notion.p, "状态"), "需处理")
-            self.incoming("@agy 再试一次", "retry")
-            await worker.scan()
+        await worker.scan()
+        self.incoming("@agy 继续")
+        await worker.scan()
+        self.assertEqual(value(self.notion.p, "状态"), "需处理")
+        self.incoming("@agy 再试一次", "retry")
+        await worker.scan()
         original, failed, retried = self.store.all()
         self.assertIsNone(failed["session_id"])
         self.assertEqual(retried["resume_session_id"], original["session_id"])
         self.assertEqual(value(self.notion.p, "状态"), "待我验收")
 
-    async def test_linux_leaves_agy_card_and_mention_untouched(self):
-        self.notion.p["properties"]["执行人"] = {"type": "select", "select": {"name": "agy"}}
+    async def test_agy_comment_waits_for_enabled_executable_cli(self):
         self.relation_project()
-        self.config.agents["agy"] = {"command": "/usr/bin/true", "enabled": True}
-        self.incoming("@agy 继续")
-        with patch("notion_agent.config.platform", "linux"):
-            result = await self.worker().scan()
-        self.assertIn("macOS", result[0]["reason"])
-        self.assertEqual(value(self.notion.p, "状态"), "待办")
-        self.assertEqual(self.calls, 0)
-        self.assertFalse(self.notion.writes or self.notion.comments or self.store.all())
+        self.notion.update("page-1", status="需处理")
+        comment = self.incoming("@agy 继续")
+        worker = self.worker()
+        await worker.scan()
+        self.assertTrue(any("Agent 未启用" in text for text in self.notion.comments.values()))
+
+        self.config.agents["agy"] = {"command": str(self.root / "missing-agy")}
+        await worker.scan()
+        self.assertTrue(any("CLI 不存在或不可执行" in text for text in self.notion.comments.values()))
+        self.assertEqual(value(self.notion.p, "状态"), "需处理")
+        self.assertFalse(self.store.triggered("page-1", comment["id"], "agy"))
+
+        self.config.agents["agy"]["command"] = "/usr/bin/true"
+        await worker.scan()
+        run, = self.store.all()
+        self.assertEqual(run["agent"], "agy")
+        self.assertEqual(run["trigger"]["id"], comment["id"])
+        self.assertEqual(value(self.notion.p, "状态"), "待我验收")
 
     async def delegate(self, config, run, store):
         await self.fake_runner(config, run, store)
@@ -1704,18 +1710,17 @@ print(json.dumps({"type": "result", "subtype": "success", "session_id": "claude-
         async def save_unstarted(run, _config):
             (Path(run["run_dir"]) / "events.jsonl").touch()
 
-        with patch("notion_agent.config.platform", "darwin"):
-            worker = self.worker()
-            with patch.object(worker, "run_claimed", side_effect=save_unstarted):
-                await worker.once()
-            self.restart()
-            await self.worker().once()
-            failed, = self.store.all()
-            self.assertEqual(failed["phase"], "complete")
-            self.assertNotIn("protocol_error", failed)
+        worker = self.worker()
+        with patch.object(worker, "run_claimed", side_effect=save_unstarted):
+            await worker.once()
+        self.restart()
+        await self.worker().once()
+        failed, = self.store.all()
+        self.assertEqual(failed["phase"], "complete")
+        self.assertNotIn("protocol_error", failed)
 
-            self.incoming("@agy 重新开始")
-            await self.worker().once()
+        self.incoming("@agy 重新开始")
+        await self.worker().once()
 
         self.assertEqual(self.calls, 1)
         retried = self.store.latest("page-1")
