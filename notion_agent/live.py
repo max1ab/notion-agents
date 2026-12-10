@@ -141,7 +141,10 @@ class LiveTurn:
                 self.server_request(message)
             elif message.get("id") == request:
                 if "error" in message:
-                    raise ValueError(f"{method}: {message['error'].get('message', '请求失败')}")
+                    detail = message["error"].get("message", "请求失败")
+                    if method == "thread/resume" and "already has an active writer" in detail:
+                        raise ValueError("Codex 原会话正在被其他进程占用。关闭占用该会话的窗口后，再发一条 @codex 评论。")
+                    raise ValueError(f"{method}: {detail}")
                 return message["result"]
 
     def server_request(self, message):

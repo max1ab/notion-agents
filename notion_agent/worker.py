@@ -30,6 +30,7 @@ from .runners import child_environment, execute, json_events, process_alive, par
 from .store import run_triggers, updates_issue_status
 
 log = logging.getLogger(__name__)
+COMMENT_READ_BATCH_SIZE = 6
 
 # A sealed run waiting for reconciliation blocks only its own issue, silently.
 WAITING = "存在未结束的本地运行，等待对账"
@@ -1272,30 +1273,32 @@ class Worker:
             if guarded := [run["id"] for run in self.store.all(active=True) if self.guards_machine(run)]:
                 log.warning("运行 %s 的进程可能仍在执行，本轮不接新任务", ", ".join(guarded))
                 return []
-            if background and len(self.jobs) >= self.config.max_parallel_projects:
-                return []
         try:
             self.refresh_projects(sync=not dry_run)
         except NotionError as error:
             if not dry_run:
                 self.record_global_scan_failure("刷新项目配置", error)
             raise
-        if not dry_run and await self.scan_comments(background=background):
-            self.clear_global_scan_failure()
-            return []
         try:
+            status = "待办" if dry_run else None
             if getattr(self.notion, "project_property_type", None) == "relation":
-                rows = self.notion.query(self.config.machine_id, project_ids=list(self.config.projects))
+                rows = await asyncio.to_thread(self.notion.query, self.config.machine_id,
+                                               project_ids=list(self.config.projects), status=status)
             else:
-                rows = self.notion.query(self.config.machine_id)
+                rows = await asyncio.to_thread(self.notion.query, self.config.machine_id, status=status)
         except NotionError as error:
             if not dry_run:
-                self.record_global_scan_failure("扫描待办任务", error)
+                self.record_global_scan_failure("扫描任务列表", error)
             raise
         if not dry_run:
+            stop = await self.scan_comments(rows, background=background)
             self.clear_global_scan_failure()
+            if stop:
+                return []
         result = []
         for page in rows:
+            if value(page, "状态") != "待办" or page.get("archived") or page.get("in_trash"):
+                continue
             eligible_before_body = False
             try:
                 page = self.effective_page(page)
@@ -1350,8 +1353,10 @@ class Worker:
                             known_pending=True,
                         )
                     continue
-            # Single task per scan; poll picks up freshly edited priorities/configuration.
-            break
+                # Reconcile an uncertain claim before accepting more work.
+                break
+            if not background:
+                break
         return result
 
     async def once(self):
@@ -1463,39 +1468,46 @@ class Worker:
         else:
             self.notion.post_comment(*params, display_name="调度程序")
 
-    async def scan_comments(self, *, background=False):
-        """Poll all local issues, regardless of status; durable triggers prevent replay."""
-        try:
-            if getattr(self.notion, "project_property_type", None) == "relation":
-                rows = self.notion.query(self.config.machine_id, project_ids=list(self.config.projects), status=None)
-            else:
-                rows = self.notion.query(self.config.machine_id, status=None)
-        except NotionError as error:
-            self.record_global_scan_failure("扫描评论", error)
-            raise
+    async def scan_comments(self, rows, *, background):
+        """Scan comments on the current queue snapshot. Return true to stop this scan."""
         since = datetime.fromisoformat(self.store.comments_since)
-        for page in rows:
-            if page.get("archived") or page.get("in_trash"):
-                continue
-            claimed = len(self.store.history(page["id"]))
-            try:
-                page = self.effective_page(page)
-                if self.foreign_child_project(page) or (background and self.project_busy(page)):
+        pages = [page for page in rows if not (page.get("archived") or page.get("in_trash"))]
+
+        async def read_comments(page):
+            page = await asyncio.to_thread(self.effective_page, page)
+            if self.foreign_child_project(page) or (background and self.project_busy(page)):
+                return None
+            comments = await asyncio.to_thread(self.notion.list_comments, page["id"])
+            return page, comments
+
+        for offset in range(0, len(pages), COMMENT_READ_BATCH_SIZE):
+            batch = pages[offset:offset + COMMENT_READ_BATCH_SIZE]
+            results = await asyncio.gather(*(read_comments(page) for page in batch), return_exceptions=True)
+            # Apply results in queue order. Only reads run concurrently.
+            for page, result in zip(batch, results):
+                if result is None:
                     continue
-                if await self.scan_page_comments(page, since, background):
-                    return True
-            except Exception as error:
-                log.error("任务 %s 评论处理失败，只影响该任务：%s: %s", page["id"], type(error).__name__, error)
-                if len(self.store.history(page["id"])) != claimed:
-                    return True
-                if isinstance(error, NotionError) and not getattr(error, "_recorded_card_claim_retry", False):
-                    self.record_card_claim_retry(
-                        page, error, detail="读取评论", source="comment_list", known_pending=False
-                    )
+                claimed = len(self.store.history(page["id"]))
+                try:
+                    if isinstance(result, BaseException):
+                        raise result
+                    page, comments = result
+                    if background and self.project_busy(page):
+                        continue
+                    if await self.scan_page_comments(page, comments, since, background) and not background:
+                        return True
+                except Exception as error:
+                    log.error("任务 %s 评论处理失败，只影响该任务：%s: %s", page["id"], type(error).__name__, error)
+                    if len(self.store.history(page["id"])) != claimed:
+                        return True
+                    if isinstance(error, NotionError) and not getattr(error, "_recorded_card_claim_retry", False):
+                        self.record_card_claim_retry(
+                            page, error, detail="读取评论", source="comment_list", known_pending=False
+                        )
         return False
 
-    async def scan_page_comments(self, page, since, background):
-        comments = list(self.notion.list_comments(page["id"]))
+    async def scan_page_comments(self, page, comments, since, background):
+        comments = list(comments)
         sent_ids = self.store.sent_comment_ids(page["id"])
         steers = {(item["comment"]["id"], item["agent"]): item for item in self.store.steers(page["id"])}
         visible_ids = {comment["id"] for comment in comments}
@@ -1671,12 +1683,7 @@ class Worker:
                     if refreshed.state_dir != self.config.state_dir or refreshed.machine_id != self.config.machine_id or refreshed.data_source_id != self.config.data_source_id:
                         raise ValueError("修改机器名、state_dir 或任务库后请重启服务")
                     self.config = refreshed
-                    for _ in range(max(1, refreshed.max_parallel_projects - len(self.jobs))):
-                        before = len(self.jobs)
-                        await self.scan(background=True)
-                        if len(self.jobs) == before:
-                            break
-                        await asyncio.sleep(0)
+                    await self.scan(background=True)
                     log.info("扫描完成：本机项目 %s", ", ".join(p.get("name", k) for k, p in self.config.projects.items()) or "无")
                     delay = self.config.poll_seconds
                 except Exception as error:

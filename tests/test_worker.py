@@ -752,6 +752,18 @@ else:
         for project in ("alias", "child", "second", "third"):
             self.add_card(project, project)
 
+        initial_comment = self.incoming("@codex 开始第一张卡", "start-first")
+        third_comment = {**initial_comment, "id": "start-third", "rich_text": rich("@codex 开始第三张卡")}
+        original_comments = self.notion.list_comments
+        self.notion.list_comments = lambda page_id: [third_comment] if page_id == "third" else original_comments(page_id)
+        queries = []
+        original_query = self.notion.query
+
+        def query(machine, project_ids=None, status="待办"):
+            queries.append(status)
+            return original_query(machine, project_ids=project_ids, status=status)
+
+        self.notion.query = query
         started = asyncio.Queue()
         release_second = asyncio.Event()
         cancelled = set()
@@ -772,15 +784,19 @@ else:
         worker = Worker(self.config, self.notion, self.store, runner)
         serving = asyncio.create_task(worker.serve())
         try:
-            first_batch = {await asyncio.wait_for(started.get(), 5) for _ in range(2)}
-            self.assertEqual(first_batch, {"page-1", "second"})
-            self.assertEqual(len(worker.jobs), 2)
+            first_batch = {await asyncio.wait_for(started.get(), 5) for _ in range(3)}
+            self.assertEqual(first_batch, {"page-1", "second", "third"})
+            self.assertEqual(queries, [None])
+            self.assertEqual(len(worker.jobs), 3)
+            self.assertTrue(self.store.triggered("page-1", initial_comment["id"], "Codex"))
+            self.assertTrue(self.store.triggered("third", third_comment["id"], "Codex"))
             self.assertEqual(value(self.notion.p, "状态"), "执行中")
-            for waiting in ("alias", "child", "third"):
+            for waiting in ("alias", "child"):
                 self.assertEqual(value(self.notion.card(waiting), "状态"), "待办")
             comment = self.incoming("@codex 等当前任务结束再继续")
+            second_job = next(task for run, task in worker.jobs.values() if run["page_id"] == "second")
             release_second.set()
-            self.assertEqual(await asyncio.wait_for(started.get(), 5), "third")
+            await asyncio.wait_for(second_job, 5)
             self.assertFalse(self.store.triggered("page-1", comment["id"], "Codex"))
             self.assertEqual(value(self.notion.p, "状态"), "执行中")
             self.assertEqual(value(self.notion.card("second"), "状态"), "待我验收")
@@ -802,11 +818,10 @@ else:
         self.assertEqual(self.calls, 1)
         self.assertEqual(value(self.notion.card("page-2"), "状态"), "待办")
 
-    async def test_steer_full_slot_scans_only_same_card_and_agent_and_survives_restart(self):
+    async def test_steer_while_project_busy_scans_only_same_card_and_agent_and_survives_restart(self):
         worker = self.worker()
         started, release = asyncio.Event(), asyncio.Event()
         offers = []
-        self.config.max_parallel_projects = 1
         self.add_card("unrelated", "demo")
         self.incoming("@codex 开工前的旧评论", "old", created="2026-12-03T08:00:00.000Z")
         self.store.db.execute("UPDATE metadata SET value=? WHERE key='comments_since'", ("2026-12-03T08:00:10+00:00",))
@@ -932,7 +947,6 @@ else:
             raise FileNotFoundError("test launch failed")
 
         worker.runner = runner
-        self.config.max_parallel_projects = 1
         await worker.scan(background=True)
         await asyncio.wait_for(started.wait(), 1)
         comment = self.incoming("@codex 启动失败前的补充", "failed-launch")
@@ -1904,7 +1918,6 @@ print(json.dumps({"type": "result", "subtype": "success", "session_id": "claude-
 
     async def test_backlog_merge_with_codex_live_steer_and_restart(self):
         self.config.agents["Claude Code"]["command"] = "/usr/bin/true"
-        self.config.max_parallel_projects = 1
         self.notion.update("page-1", status="草稿")
         self.store.db.execute("UPDATE metadata SET value=? WHERE key='comments_since'", ("2026-12-09T11:00:00+00:00",))
         self.store.db.commit()
@@ -2557,6 +2570,8 @@ print(json.dumps({"type": "result", "subtype": "success", "session_id": "claude-
         self.assertEqual(self.calls, 0)
 
     async def test_preclaim_global_outage_records_locally_shows_claim_wait_and_keeps_exec_timing_separate(self):
+        self.store.db.execute("UPDATE metadata SET value=? WHERE key='comments_since'",
+                              ("2026-12-10T03:00:00+00:00",))
         self.config.execution_data_source_id = "records"
         self.notion.update("page-1", status="草稿", summary="原摘要")
         self.add_card("page-2", "demo")
@@ -2631,6 +2646,8 @@ print(json.dumps({"type": "result", "subtype": "success", "session_id": "claude-
         self.assertEqual(self.notion.execution_records[run["id"]]["end"], "2026-12-10T03:42:00+00:00")
 
     async def test_card_specific_preclaim_retry_updates_summary_and_carries_into_claim(self):
+        self.store.db.execute("UPDATE metadata SET value=? WHERE key='comments_since'",
+                              ("2026-12-10T03:00:00+00:00",))
         self.notion.update("page-1", status="草稿")
         self.incoming("@codex 请排查问题", "c-preclaim", created="2026-12-10T03:14:00Z")
 
@@ -2701,7 +2718,38 @@ print(json.dumps({"type": "result", "subtype": "success", "session_id": "claude-
         self.assertEqual(value(self.notion.p, "状态"), "待我验收")
         self.assertEqual(value(self.notion.p, "运行摘要"), "已完成，等你验收 · 接单等待 6 分钟（接单重试 2 次）")
 
+    async def test_comment_reads_overlap_but_claims_follow_queue_order(self):
+        self.add_card("page-2", "demo")
+        first = self.incoming("@codex 第一张卡", "first-comment")
+        second = {**first, "id": "second-comment", "rich_text": rich("@codex 第二张卡")}
+        release_first = threading.Event()
+        second_read = threading.Event()
+
+        def list_comments(page_id):
+            if page_id == "page-1":
+                if not release_first.wait(5):
+                    raise NotionError("test fixture timed out")
+                return [first]
+            second_read.set()
+            return [second]
+
+        self.notion.list_comments = list_comments
+        rows = self.notion.query(self.config.machine_id, status=None)
+        scan = asyncio.create_task(self.worker().scan_comments(rows, background=False))
+        try:
+            self.assertTrue(await asyncio.to_thread(second_read.wait, 2))
+            self.assertFalse(scan.done())
+        finally:
+            release_first.set()
+            claimed = await scan
+
+        self.assertTrue(claimed)
+        self.assertTrue(self.store.triggered("page-1", "first-comment", "Codex"))
+        self.assertFalse(self.store.triggered("page-2", "second-comment", "Codex"))
+
     async def test_list_comments_failure_stays_local_until_comment_confirmed_and_clears_when_idle(self):
+        self.store.db.execute("UPDATE metadata SET value=? WHERE key='comments_since'",
+                              ("2026-12-10T03:00:00+00:00",))
         self.notion.update("page-1", status="草稿", summary="原草稿摘要")
         self.add_card("page-2", "demo")
         self.notion.update("page-2", status="完成", summary="已完成，等你验收。")

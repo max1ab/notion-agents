@@ -102,6 +102,15 @@ class LiveTests(unittest.IsolatedAsyncioTestCase):
         await asyncio.wait_for(task, 2)
         self.assertEqual(receipts, ["sending", "followup"])
 
+    async def test_codex_resume_reports_active_writer(self):
+        live = LiveTurn("Codex", self.process, self.events)
+        resume = asyncio.create_task(live.request("thread/resume", threadId="thread"))
+        self.addAsyncCleanup(self.finish, resume)
+        request = await self.sent()
+        self.feed(id=request["id"], error={"code": -32600, "message": "thread thread already has an active writer"})
+        with self.assertRaisesRegex(ValueError, "原会话正在被其他进程占用"):
+            await resume
+
     async def test_claude_replay_is_not_proof_of_same_turn(self):
         live, task = await self.start("Claude Code")
         initial = await self.sent()
