@@ -5,8 +5,10 @@ import copy
 import hashlib
 import json
 import logging
+import math
 import os
 import re
+import time
 import uuid
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -14,7 +16,7 @@ from pathlib import Path
 from . import agy, workspace
 from .config import AGENT_NAMES, load
 from .images import ImageCache, ImageError, image_capability_error, image_label
-from .notion import assignee, assignee_property, value, project_key, text_of, NotionError
+from .notion import assignee, assignee_property, value, project_key, text_of, NotionError, NotionRequestRejected
 from .progress import (
     ProgressStream,
     PROGRESS_MESSAGE,
@@ -31,6 +33,24 @@ from .store import run_triggers, updates_issue_status
 
 log = logging.getLogger(__name__)
 COMMENT_READ_BATCH_SIZE = 6
+COLD_COMPLETED_AGE_SECONDS = 24 * 3600
+COLD_COMMENT_SCAN_SECONDS = 300
+TRANSIENT_BACKOFF_CAP_SECONDS = 60
+
+
+def scan_retry_delay(poll_seconds, failures, error):
+    """Recover quickly from transient network/5xx blips; stay polite on rejections/config errors."""
+    if isinstance(error, NotionError) and not isinstance(error, NotionRequestRejected):
+        cap = max(poll_seconds, TRANSIENT_BACKOFF_CAP_SECONDS)
+        base = max(min(poll_seconds / 2, 15), 1)
+        exponent = max(failures - 1, 0)
+    else:
+        cap = 300
+        base = poll_seconds
+        exponent = max(failures, 1)
+    if exponent >= math.log2(cap / base):
+        return cap
+    return max(base * 2 ** exponent, 1)
 
 # A sealed run waiting for reconciliation blocks only its own issue, silently.
 WAITING = "存在未结束的本地运行，等待对账"
@@ -41,6 +61,10 @@ AGENT_ALIAS_PATTERN = r"codex|claude(?:[ \t]+code)?|agy"
 
 def now():
     return datetime.now(timezone.utc).isoformat()
+
+
+def monotonic():
+    return time.monotonic()
 
 
 def format_timeline_time(iso_text):
@@ -276,6 +300,7 @@ class Worker:
         self.image_cache = ImageCache(config.state_dir / "image-cache", store)
         self._in_flight_images = {}
         self._agy_image_cap_cache = {}
+        self._last_cold_comment_scan = None
 
     def read_body_and_images(self, page_id, *, start_index=1, source="body"):
         reader = getattr(self.notion, "body_with_images", None)
@@ -357,7 +382,7 @@ class Worker:
             else:
                 self._in_flight_images[sha] = count - 1
 
-    def effective_page(self, page):
+    def effective_page(self, page, *, page_cache=None):
         """Overlay the three inheritable fields on a copy of the child."""
         field = getattr(self.notion, "parent_property", None)
         if not field:
@@ -376,7 +401,12 @@ class Worker:
             if normalized in seen:
                 raise ValueError("任务父子关系存在循环")
             seen.add(normalized)
-            current = self.notion.page(parent_id)
+            if page_cache is not None and normalized in page_cache:
+                current = page_cache[normalized]
+            else:
+                current = self.notion.page(parent_id)
+                if page_cache is not None:
+                    page_cache[normalized] = current
             if current.get("archived") or current.get("in_trash"):
                 raise ValueError("父卡已归档或移入回收站")
             if "direct_parent" not in page:
@@ -998,12 +1028,12 @@ class Worker:
                 self.comment_problem(page, trigger, agent, reason)
             else:
                 self.reject(page, reason)
+            return reason
         reason = self.candidate(page, agent)
         if reason in (WAITING, MANUAL):
-            return
+            return None
         if reason:
-            decline(reason)
-            return
+            return decline(reason)
         try:
             body, body_images = self.read_body_and_images(page["id"], start_index=1, source="body")
             parent_body, parent_images = (
@@ -1011,17 +1041,14 @@ class Worker:
                 if "direct_parent" in page else (None, [])
             )
         except ValueError as error:
-            decline(str(error))
-            return
+            return decline(str(error))
         raw_images = [*body_images, *parent_images]
         if not body.strip() and not trigger:
-            self.reject(page, "任务正文不能为空")
-            return
+            return decline("任务正文不能为空")
         snapshot = task_snapshot(page, body)
         target_agent = agent or snapshot["agent"]
         if image_error := self.check_image_capability(target_agent, raw_images):
-            decline(image_error)
-            return
+            return decline(image_error)
         history = self.store.history(page["id"])
         owner = history[0]["agent"] if history else (agent or snapshot["agent"])
         primary = not trigger or agent == owner
@@ -1053,8 +1080,7 @@ class Worker:
             try:
                 guide = self.notion.body(self.config.agent_guide_page_id)
             except ValueError as error:
-                decline("Agent 使用说明读取失败：" + str(error))
-                return
+                return decline("Agent 使用说明读取失败：" + str(error))
         project = copy.deepcopy(self.config.projects[snapshot["project"]])
         project_page_id = project.get("notion_page_id")
         if project_page_id:
@@ -1063,20 +1089,18 @@ class Worker:
                 if len(instructions.encode("utf-8")) > 64000:
                     raise ValueError("项目指令正文超过 64000 字节，请缩短")
             except ValueError as error:
-                decline("项目指令读取失败：" + str(error))
-                return
+                return decline("项目指令读取失败：" + str(error))
             current_project = self.notion.page(project_page_id)
             if current_project.get("last_edited_time") != project.get("notion_last_edited_time"):
                 log.info("项目配置正在编辑，本轮跳过 %s", snapshot["project"])
-                return
+                return None
             project["instructions"] = instructions
         if len((guide + project.get("instructions", "")).encode("utf-8")) > 64000:
-            decline("使用说明与项目指令合计超过 64000 字节")
-            return
+            return decline("使用说明与项目指令合计超过 64000 字节")
         check = self.effective_page(self.notion.page(page["id"]))
         if fingerprint(task_snapshot(check, body)) != fingerprint(snapshot) or check.get("last_edited_time") != page.get("last_edited_time"):
             log.info("任务正在编辑，本轮跳过 %s", page["id"])
-            return
+            return None
         if parent_body is not None:
             snapshot["parent"] = {**snapshot["parent"], "body": parent_body}
         run_id = str(uuid.uuid4())
@@ -1084,10 +1108,9 @@ class Worker:
         try:
             prepared = workspace.prepare(project, snapshot["kind"], run_dir, run_id)
         except ValueError as error:
-            decline(str(error))
-            return
+            return decline(str(error))
         if background and self.project_busy(page, Path(prepared["workspace"])):
-            return
+            return None
         resolved_images = []
         in_flight_hashes = []
         try:
@@ -1096,8 +1119,7 @@ class Worker:
                     resolved_images = self.resolve_images(raw_images)
                     in_flight_hashes = [item["sha256"] for item in resolved_images]
                 except ValueError as error:
-                    decline(str(error))
-                    return
+                    return decline(str(error))
             if resolved_images:
                 keep_keys = ("index", "block_id", "last_edited_time", "caption", "sha256", "media_type")
                 body_meta = [{k: item[k] for k in keep_keys} for item in resolved_images if item["source"] == "body"]
@@ -1263,7 +1285,37 @@ class Worker:
             self.flush_progress()
             await asyncio.sleep(self.config.poll_seconds)
 
-    async def scan(self, dry_run=False, *, background=False):
+    def is_cold_completed_card(self, page, current_time):
+        if value(page, "状态") != "完成":
+            return False
+        page_id = page["id"]
+        if any(run["page_id"] == page_id for run, _ in self.jobs.values()):
+            return False
+        if self.store.get_network_retry("card", page_id) is not None:
+            return False
+        history = self.store.history(page_id)
+        if any(run["phase"] != "complete" for run in history):
+            return False
+        if any(item["status"] == "followup" for item in self.store.steers(page_id)):
+            return False
+        for source in history:
+            if source.get("resolution"):
+                continue
+            for action in source.get("actions", ()):
+                key = f'auto:{source["id"]}:{action["kind"]}'
+                if self.store.triggered(page_id, key, action["agent"]):
+                    continue
+                if "stopped" not in action:
+                    return False
+                notice = "stop-" + action["kind"]
+                if not source.get("comment_operations", {}).get(notice, {}).get("comment_id"):
+                    return False
+        edited_at = parse_iso(page.get("last_edited_time"))
+        if edited_at is None:
+            return False
+        return (current_time - edited_at).total_seconds() >= COLD_COMPLETED_AGE_SECONDS
+
+    async def scan(self, dry_run=False, *, background=False, include_cold_comments=True):
         if not dry_run:
             await self.scan_steers()
             self.recover()
@@ -1290,8 +1342,10 @@ class Worker:
             if not dry_run:
                 self.record_global_scan_failure("扫描任务列表", error)
             raise
+        page_cache = {row["id"].replace("-", ""): row for row in rows}
         if not dry_run:
-            stop = await self.scan_comments(rows, background=background)
+            stop = await self.scan_comments(rows, background=background,
+                                            include_cold=include_cold_comments, page_cache=page_cache)
             self.clear_global_scan_failure()
             if stop:
                 return []
@@ -1301,25 +1355,26 @@ class Worker:
                 continue
             eligible_before_body = False
             try:
-                page = self.effective_page(page)
+                page = self.effective_page(page, page_cache=page_cache)
                 if self.foreign_child_project(page) or (background and self.project_busy(page)):
                     continue
                 reason = self.candidate(page)
                 if not reason:
                     eligible_before_body = True
-                    try:
-                        body, body_images = self.read_body_and_images(page["id"], start_index=1, source="body")
-                        parent_images = []
-                        if dry_run and "direct_parent" in page:
-                            _, parent_images = self.read_body_and_images(
-                                page["direct_parent"]["id"], start_index=len(body_images) + 1, source="parent"
-                            )
-                        if not body.strip():
-                            reason = "任务正文不能为空"
-                        elif image_error := self.check_image_capability(assignee(page), [*body_images, *parent_images]):
-                            reason = image_error
-                    except ValueError as error:
-                        reason = str(error)
+                    if dry_run:
+                        try:
+                            body, body_images = self.read_body_and_images(page["id"], start_index=1, source="body")
+                            parent_images = []
+                            if "direct_parent" in page:
+                                _, parent_images = self.read_body_and_images(
+                                    page["direct_parent"]["id"], start_index=len(body_images) + 1, source="parent"
+                                )
+                            if not body.strip():
+                                reason = "任务正文不能为空"
+                            elif image_error := self.check_image_capability(assignee(page), [*body_images, *parent_images]):
+                                reason = image_error
+                        except ValueError as error:
+                            reason = str(error)
             except Exception as error:
                 # One unreadable card must not stop the rest of the queue.
                 log.error("任务 %s 读取失败，本轮跳过：%s: %s", page["id"], type(error).__name__, error)
@@ -1330,7 +1385,8 @@ class Worker:
                     )
                 result.append({"id": page["id"], "title": value(page, "任务"), "eligible": False, "reason": f"读取失败：{error}"})
                 continue
-            result.append({"id": page["id"], "title": value(page, "任务"), "eligible": not bool(reason), "reason": reason})
+            entry = {"id": page["id"], "title": value(page, "任务"), "eligible": not bool(reason), "reason": reason}
+            result.append(entry)
             if dry_run:
                 continue
             if reason == WAITING:
@@ -1343,9 +1399,13 @@ class Worker:
                 if reason:
                     self.reject(page, reason)
                     continue
-                await self.accept(page, background=background)
+                declined = await self.accept(page, background=background)
+                if declined:
+                    entry.update(eligible=False, reason=declined)
             except Exception as error:
                 log.error("任务 %s 处理失败，只影响该任务：%s: %s", page["id"], type(error).__name__, error)
+                if not reason:
+                    entry.update(eligible=False, reason=f"读取失败：{error}")
                 if len(self.store.history(page["id"])) == claimed:
                     if isinstance(error, NotionError) and not reason:
                         self.record_card_claim_retry(
@@ -1355,7 +1415,7 @@ class Worker:
                     continue
                 # Reconcile an uncertain claim before accepting more work.
                 break
-            if not background:
+            if not background and len(self.store.history(page["id"])) != claimed:
                 break
         return result
 
@@ -1468,23 +1528,44 @@ class Worker:
         else:
             self.notion.post_comment(*params, display_name="调度程序")
 
-    async def scan_comments(self, rows, *, background):
+    async def scan_comments(self, rows, *, background, include_cold=True, page_cache=None):
         """Scan comments on the current queue snapshot. Return true to stop this scan."""
         since = datetime.fromisoformat(self.store.comments_since)
-        pages = [page for page in rows if not (page.get("archived") or page.get("in_trash"))]
+        current_time = datetime.now(timezone.utc)
+        pages = [
+            page for page in rows
+            if not (page.get("archived") or page.get("in_trash"))
+            and (include_cold or not self.is_cold_completed_card(page, current_time))
+        ]
 
         async def read_comments(page):
-            page = await asyncio.to_thread(self.effective_page, page)
+            page = await asyncio.to_thread(self.effective_page, page, page_cache=page_cache)
             if self.foreign_child_project(page) or (background and self.project_busy(page)):
                 return None
             comments = await asyncio.to_thread(self.notion.list_comments, page["id"])
             return page, comments
 
-        for offset in range(0, len(pages), COMMENT_READ_BATCH_SIZE):
-            batch = pages[offset:offset + COMMENT_READ_BATCH_SIZE]
-            results = await asyncio.gather(*(read_comments(page) for page in batch), return_exceptions=True)
-            # Apply results in queue order. Only reads run concurrently.
-            for page, result in zip(batch, results):
+        inflight = {}
+        next_to_start = 0
+
+        def refill():
+            nonlocal next_to_start
+            while next_to_start < len(pages) and len(inflight) < COMMENT_READ_BATCH_SIZE:
+                inflight[next_to_start] = asyncio.create_task(read_comments(pages[next_to_start]))
+                next_to_start += 1
+
+        refill()
+        try:
+            for index, page in enumerate(pages):
+                refill()
+                task = inflight.pop(index)
+                try:
+                    result = await task
+                except asyncio.CancelledError:
+                    raise
+                except Exception as error:
+                    result = error
+                refill()
                 if result is None:
                     continue
                 claimed = len(self.store.history(page["id"]))
@@ -1504,6 +1585,14 @@ class Worker:
                         self.record_card_claim_retry(
                             page, error, detail="读取评论", source="comment_list", known_pending=False
                         )
+        finally:
+            for task in inflight.values():
+                if not task.done():
+                    task.cancel()
+            if inflight:
+                await asyncio.gather(*inflight.values(), return_exceptions=True)
+        if include_cold:
+            self._last_cold_comment_scan = monotonic()
         return False
 
     async def scan_page_comments(self, page, comments, since, background):
@@ -1674,7 +1763,7 @@ class Worker:
 
     async def serve(self):
         log.info("服务启动：机器 %s，每 %s 秒扫描一次", self.config.machine_id, self.config.poll_seconds)
-        delay = self.config.poll_seconds
+        failures = 0
         progress_job = asyncio.create_task(self.publish_progress())
         try:
             while True:
@@ -1683,14 +1772,19 @@ class Worker:
                     if refreshed.state_dir != self.config.state_dir or refreshed.machine_id != self.config.machine_id or refreshed.data_source_id != self.config.data_source_id:
                         raise ValueError("修改机器名、state_dir 或任务库后请重启服务")
                     self.config = refreshed
-                    await self.scan(background=True)
+                    mono = monotonic()
+                    include_cold = (self._last_cold_comment_scan is None
+                                    or mono - self._last_cold_comment_scan >= COLD_COMMENT_SCAN_SECONDS)
+                    await self.scan(background=True, include_cold_comments=include_cold)
                     log.info("扫描完成：本机项目 %s", ", ".join(p.get("name", k) for k, p in self.config.projects.items()) or "无")
+                    failures = 0
                     delay = self.config.poll_seconds
                 except Exception as error:
                     if isinstance(error, NotionError) and not getattr(error, "_recorded_global_scan_failure", False):
                         self.record_global_scan_failure("扫描看板", error)
-                    log.error("扫描失败：%s: %s", type(error).__name__, error)
-                    delay = min(max(delay * 2, 1), 300)
+                    failures += 1
+                    delay = scan_retry_delay(self.config.poll_seconds, failures, error)
+                    log.error("扫描失败，%s 秒后重试：%s: %s", delay, type(error).__name__, error)
                 await asyncio.sleep(delay)
         finally:
             jobs = [progress_job, *(job for _, job in self.jobs.values())]

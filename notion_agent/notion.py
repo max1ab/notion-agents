@@ -4,6 +4,7 @@ import asyncio
 import json
 from contextlib import closing
 from datetime import datetime
+import http.client
 from pathlib import Path
 from threading import Lock
 import time
@@ -42,6 +43,38 @@ class ExecutionWriteUncertain(NotionError):
 
 
 TIMING_PROPERTIES = {"最近耗时（秒）": "latest_seconds", "累计耗时（秒）": "total_seconds", "执行次数": "execution_count"}
+PROJECTS_REQUIRED_FIELDS = (("项目", "title"), ("执行机器", "rich_text"), ("本机目录", "rich_text"))
+PROJECTS_SCHEMA_TTL_SECONDS = 300
+READ_TIMEOUT_SECONDS = 15
+WRITE_TIMEOUT_SECONDS = 30
+READ_RETRY_DELAYS = (0.5, 1.5)
+READ_TIMEOUT_RETRIES = 1
+
+
+def monotonic():
+    return time.monotonic()
+
+
+def is_retryable_read(method, path):
+    clean = path.split("?", 1)[0]
+    return method == "GET" or (method == "POST" and clean.endswith("/query"))
+
+
+def _is_timeout_error(error):
+    return isinstance(error, TimeoutError) or (
+        isinstance(error, urllib.error.URLError) and isinstance(error.reason, TimeoutError)
+    )
+
+
+def _retry_after_seconds(value, fallback):
+    if value is not None:
+        try:
+            parsed = float(value)
+            if parsed >= 0:
+                return min(parsed, 60.0)
+        except ValueError:
+            pass
+    return min(float(fallback), 60.0)
 
 
 def rich(text):
@@ -165,8 +198,16 @@ class Notion:
         self.request_lock = Lock()
 
     def request(self, method, path, body=None):
-        """Retry reads/rate limits only. Ambiguous mutations reconcile on next scan."""
-        for attempt in range(5):
+        """Retry idempotent reads on transient failures and any request on 429.
+
+        Ambiguous mutations must never retry here; they reconcile on next scan.
+        """
+        retryable_read = is_retryable_read(method, path)
+        timeout = READ_TIMEOUT_SECONDS if retryable_read else WRITE_TIMEOUT_SECONDS
+        rate_limit_attempts = 0
+        transient_attempts = 0
+        timeout_retries = 0
+        while True:
             with self.request_lock:
                 current = time.monotonic()
                 slot = max(current, self.last_request + 0.35)
@@ -177,23 +218,33 @@ class Notion:
                 headers={"Authorization": "Bearer " + self.token,
                          "Notion-Version": "2026-03-11", "Content-Type": "application/json"}, method=method)
             try:
-                with urllib.request.urlopen(req, timeout=30) as response:
+                with urllib.request.urlopen(req, timeout=timeout) as response:
                     return json.load(response)
             except urllib.error.HTTPError as error:
                 status = error.code
                 retry_after = error.headers.get("Retry-After") if error.headers else None
                 error.close()
                 if status == 429:
-                    time.sleep(min(float(retry_after or 2 ** attempt), 60))
+                    if rate_limit_attempts >= 4:
+                        raise NotionRequestRejected("Notion 限流，稍后重试") from None
+                    time.sleep(_retry_after_seconds(retry_after, 2 ** rate_limit_attempts))
+                    rate_limit_attempts += 1
                     continue
-                if method == "GET" and status >= 500 and attempt < 4:
-                    time.sleep(2 ** attempt)
+                if retryable_read and status >= 500 and transient_attempts < len(READ_RETRY_DELAYS):
+                    time.sleep(READ_RETRY_DELAYS[transient_attempts])
+                    transient_attempts += 1
                     continue
                 failure = NotionRequestRejected if status in (400, 401, 403, 404, 413, 422) else NotionError
                 raise failure(f"Notion {method} {path}: HTTP {status}") from None
-            except (urllib.error.URLError, TimeoutError, OSError):
+            except (urllib.error.URLError, TimeoutError, OSError, http.client.HTTPException) as error:
+                if retryable_read and transient_attempts < len(READ_RETRY_DELAYS):
+                    if not _is_timeout_error(error) or timeout_retries < READ_TIMEOUT_RETRIES:
+                        if _is_timeout_error(error):
+                            timeout_retries += 1
+                        time.sleep(READ_RETRY_DELAYS[transient_attempts])
+                        transient_attempts += 1
+                        continue
                 raise NotionError(f"Notion {method} {path}: 网络错误或响应不确定") from None
-        raise NotionRequestRejected("Notion 限流，稍后重试")
 
     def source_schema(self):
         return self.request("GET", "data_sources/" + self.source)
@@ -272,18 +323,43 @@ class Notion:
         rows = list({p["id"]: p for p in rows}.values())
         return sorted(rows, key=lambda p: ({"高": 0, "中": 1, "低": 2}.get(value(p, "优先级"), 3), p.get("created_time", "")))
 
-    def projects(self, source_id, machine_id, by_id=False):
+    def _check_projects_schema(self, source_id):
         schema = self.request("GET", "data_sources/" + source_id)["properties"]
-        for name, kind in (("项目", "title"), ("执行机器", "rich_text"), ("本机目录", "rich_text")):
+        for name, kind in PROJECTS_REQUIRED_FIELDS:
             if schema.get(name, {}).get("type") != kind:
+                self._projects_schema_checked = None
                 raise ValueError(f"项目表字段 {name} 必须为 {kind}")
+        self._projects_schema_checked = (source_id, monotonic())
+
+    def _projects_schema_fresh(self, source_id):
+        checked = getattr(self, "_projects_schema_checked", None)
+        return (checked is not None and checked[0] == source_id
+                and (monotonic() - checked[1]) < PROJECTS_SCHEMA_TTL_SECONDS)
+
+    def projects(self, source_id, machine_id, by_id=False):
+        fresh = self._projects_schema_fresh(source_id)
+        if not fresh:
+            self._check_projects_schema(source_id)
         body = {"filter": {"property": "执行机器", "rich_text": {"equals": machine_id}}, "page_size": 100}
         projects = {}
+        saw_rows = False
         while True:
-            result = self.request("POST", f"data_sources/{source_id}/query", body)
+            try:
+                result = self.request("POST", f"data_sources/{source_id}/query", body)
+            except NotionRequestRejected:
+                if fresh:
+                    self._projects_schema_checked = None
+                    self._check_projects_schema(source_id)
+                raise
             for row in result["results"]:
                 if row.get("archived") or row.get("in_trash"):
                     continue
+                saw_rows = True
+                props = row.get("properties", {})
+                for name, kind in PROJECTS_REQUIRED_FIELDS:
+                    if props.get(name, {}).get("type") != kind:
+                        self._projects_schema_checked = None
+                        raise ValueError(f"项目表字段 {name} 必须为 {kind}")
                 if value(row, "执行机器") != machine_id:
                     continue
                 name = value(row, "项目").strip()
@@ -299,8 +375,19 @@ class Notion:
                     entry["error"] = "Notion 中此项目在本机有多条配置，请保留一条"
                 projects[row["id"] if by_id else name] = entry
             if not result.get("has_more"):
-                return projects
+                break
             body["start_cursor"] = result["next_cursor"]
+        nonempty = getattr(self, "_projects_nonempty", None)
+        if nonempty is None:
+            nonempty = self._projects_nonempty = set()
+        if not saw_rows and fresh and source_id in nonempty:
+            self._projects_schema_checked = None
+            self._check_projects_schema(source_id)
+        if projects:
+            nonempty.add(source_id)
+        else:
+            nonempty.discard(source_id)
+        return projects
 
     def page(self, page_id):
         return self.request("GET", "pages/" + page_id)

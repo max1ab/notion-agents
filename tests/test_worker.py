@@ -1,5 +1,6 @@
 import asyncio
 import copy
+import http.client
 import io
 import json
 import os
@@ -10,7 +11,7 @@ import tomllib
 import unittest
 import urllib.error
 from contextlib import redirect_stdout
-from datetime import datetime
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from unittest.mock import patch
 
@@ -18,10 +19,13 @@ from notion_agent import cli
 from notion_agent.config import initial, load, save
 from notion_agent.markdown import TIMELINE_SECTION_TITLE, heading_block, timeline_entry_block
 from notion_agent.notion import (Notion, NotionError, NotionRequestRejected, CommentWriteUncertain,
-                                 ExecutionWriteUncertain, rich, text_of, value)
+                                 ExecutionWriteUncertain, PROJECTS_SCHEMA_TTL_SECONDS,
+                                 READ_TIMEOUT_SECONDS, WRITE_TIMEOUT_SECONDS,
+                                 rich, text_of, value)
 from notion_agent.runners import command, execute, parse_events, child_environment
 from notion_agent.store import Store, instance_lock
-from notion_agent.worker import Worker, outcome, readable_answer, mentioned_agents, prompt_for
+from notion_agent.worker import (Worker, outcome, readable_answer, mentioned_agents, prompt_for,
+                                 scan_retry_delay, COLD_COMMENT_SCAN_SECONDS)
 from notion_agent.workspace import prepare
 
 
@@ -3039,6 +3043,238 @@ print(json.dumps({"type": "result", "subtype": "success", "session_id": "claude-
             release.set()
             await job
 
+    async def test_cold_completed_cards_are_skipped_between_sweeps_and_hot_cards_stay_immediate(self):
+        self.store.db.execute("UPDATE metadata SET value=? WHERE key='comments_since'",
+                              ("2026-12-01T00:00:00+00:00",))
+        now_dt = datetime(2026, 12, 10, 12, 0, tzinfo=timezone.utc)
+        old_time = (now_dt - timedelta(days=3)).isoformat()
+        recent_time = (now_dt - timedelta(hours=1)).isoformat()
+
+        self.notion.p["last_edited_time"] = old_time
+        self.notion.update("page-1", status="完成")  # cold completed
+
+        self.add_card("page-recent", "demo")
+        self.notion.card("page-recent")["last_edited_time"] = recent_time
+        self.notion.update("page-recent", status="完成")  # hot: edited within 24h
+
+        self.add_card("page-active", "demo")
+        self.notion.card("page-active")["last_edited_time"] = old_time
+        self.notion.update("page-active", status="待我验收")  # hot: non-completed status
+
+        self.add_card("page-retry", "demo")
+        self.notion.card("page-retry")["last_edited_time"] = old_time
+        self.notion.update("page-retry", status="完成")
+        self.store.record_network_retry("card", "page-retry", "等待接单", "timeout", old_time,
+                                        data={"active": True, "source": "comment_list", "known_pending": False})
+
+        self.add_card("page-action", "demo")
+        self.notion.card("page-action")["last_edited_time"] = old_time
+        self.notion.update("page-action", status="完成")
+        self.store.put({
+            "id": "run-action", "page_id": "page-action", "phase": "complete", "agent": "Codex",
+            "actions": [{"kind": "派单", "agent": "Claude Code", "task": "审查"}],
+        })
+
+        self.add_card("page-stopped", "demo")
+        self.notion.card("page-stopped")["last_edited_time"] = old_time
+        self.notion.update("page-stopped", status="完成")
+        self.store.put({
+            "id": "run-stopped", "page_id": "page-stopped", "phase": "complete", "agent": "Codex",
+            "actions": [{"kind": "派单", "agent": "Claude Code", "task": "审查", "stopped": "已关闭"}],
+            "comment_operations": {"stop-派单": {"comment_id": "notice-1"}},
+        })
+
+        cold_comment = self.incoming("@codex 补充老卡", "cold-comment", created="2026-12-10T11:55:00Z")
+        scanned_ids = []
+
+        def list_comments(page_id):
+            scanned_ids.append(page_id)
+            return [cold_comment] if page_id == "page-1" else []
+
+        self.notion.list_comments = list_comments
+        worker = self.worker()
+
+        with patch("notion_agent.worker.datetime", wraps=datetime) as clock:
+            clock.now.return_value = now_dt
+            await worker.scan(background=True, include_cold_comments=False)
+            self.assertEqual(set(scanned_ids), {"page-recent", "page-active", "page-retry", "page-action"})
+            self.assertFalse(self.store.triggered("page-1", "cold-comment", "Codex"))
+
+            scanned_ids.clear()
+            await worker.scan(background=True, include_cold_comments=True)
+            self.assertIn("page-1", scanned_ids)
+            self.assertIn("page-stopped", scanned_ids)
+            self.assertTrue(self.store.triggered("page-1", "cold-comment", "Codex"))
+        for _, job in list(worker.jobs.values()):
+            await job
+
+    async def test_serve_schedules_cold_sweeps_and_resets_backoff_on_recovery(self):
+        self.config.poll_seconds = 30
+        worker = self.worker()
+        calls = []
+        sleeps = []
+        clock = [100.0]
+
+        async def fake_scan(*, background=False, include_cold_comments=True):
+            calls.append(include_cold_comments)
+            if len(calls) == 2:
+                raise NotionError("transient blip")
+            if len(calls) == 3:
+                raise NotionError("second blip")
+            if include_cold_comments:
+                worker._last_cold_comment_scan = clock[0]
+
+        async def fake_sleep(delay):
+            sleeps.append(delay)
+            if len(sleeps) == 4:
+                clock[0] += COLD_COMMENT_SCAN_SECONDS + 5
+            else:
+                clock[0] += delay
+            if len(sleeps) >= 5:
+                raise asyncio.CancelledError
+
+        async def idle_progress():
+            await asyncio.Future()
+
+        with (patch("notion_agent.worker.load", return_value=self.config),
+              patch("notion_agent.worker.monotonic", side_effect=lambda: clock[0]),
+              patch.object(worker, "scan", side_effect=fake_scan),
+              patch.object(worker, "publish_progress", side_effect=idle_progress),
+              patch("notion_agent.worker.asyncio.sleep", side_effect=fake_sleep)):
+            with self.assertRaises(asyncio.CancelledError):
+                await worker.serve()
+
+        self.assertEqual(calls, [True, False, False, False, True])
+        # Tick 1 ok (30s) -> fail 1 (15s) -> fail 2 (30s) -> recovered (30s) -> cold sweep ok (30s)
+        self.assertEqual(sleeps, [30, 15, 30, 30, 30])
+
+    async def test_scan_avoids_duplicate_body_and_parent_reads_and_continues_once_after_reject(self):
+        self.add_card("page-2", "demo")
+        body_calls = []
+        original_body = self.notion.body
+
+        def counting_body(page_id):
+            body_calls.append(page_id)
+            if page_id == "page-1":
+                return ""
+            return original_body(page_id)
+
+        self.notion.body = counting_body
+        result = await self.worker().scan()
+        self.assertEqual(body_calls, ["page-1", "page-2"])
+        self.assertEqual(value(self.notion.p, "状态"), "草稿")
+        self.assertEqual(value(self.notion.card("page-2"), "状态"), "待我验收")
+        self.assertFalse(result[0]["eligible"])
+        self.assertEqual(result[0]["reason"], "任务正文不能为空")
+        self.assertTrue(result[1]["eligible"])
+
+    async def test_scan_reuses_parent_cache_across_siblings_within_one_scan(self):
+        child_a, parent, root, _ = self.subitem_tree()
+        child_b = copy.deepcopy(child_a)
+        child_b["id"] = "child-b"
+        child_b["properties"]["状态"] = {"type": "status", "status": {"name": "草稿"}}
+        self.notion.extra_pages["child-b"] = child_b
+        child_a["properties"]["状态"] = {"type": "status", "status": {"name": "草稿"}}
+
+        page_calls = []
+        original_page = self.notion.page
+
+        def counting_page(page_id):
+            page_calls.append(page_id)
+            return original_page(page_id)
+
+        self.notion.page = counting_page
+        await self.worker().scan(background=True)
+        # Parent and root are already in rows from query(), so discovery needs 0 extra page() calls.
+        self.assertEqual(page_calls, [])
+
+    async def test_guarded_scan_does_not_advance_cold_comment_timer(self):
+        self.store.db.execute("UPDATE metadata SET value=? WHERE key='comments_since'",
+                              ("2026-12-01T00:00:00+00:00",))
+        now_dt = datetime(2026, 12, 10, 12, 0, tzinfo=timezone.utc)
+        self.notion.p["last_edited_time"] = (now_dt - timedelta(days=3)).isoformat()
+        self.notion.update("page-1", status="完成")
+        cold_comment = self.incoming("@codex 恢复后扫老卡", "cold-after-guard", created="2026-12-10T11:55:00Z")
+        self.store.put({"id": "held-run", "page_id": "other-page", "phase": "hold"})
+
+        scanned_ticks = []
+        def list_comments(page_id):
+            scanned_ticks.append((ticks, page_id))
+            return [cold_comment] if page_id == "page-1" else []
+        self.notion.list_comments = list_comments
+
+        self.config.poll_seconds = 30
+        worker = self.worker()
+        clock = [100.0]
+        ticks = 0
+        timer_after_guard = []
+
+        async def fake_sleep(delay):
+            nonlocal ticks
+            ticks += 1
+            clock[0] += delay
+            if ticks == 1:
+                timer_after_guard.append(worker._last_cold_comment_scan)
+                # Guard clears before tick 2, well inside the 5-minute cold interval.
+                held = self.store.get("held-run")
+                held["phase"] = "complete"
+                self.store.put(held)
+            else:
+                raise asyncio.CancelledError
+
+        async def idle_progress():
+            await asyncio.Future()
+
+        with (patch("notion_agent.worker.load", return_value=self.config),
+              patch("notion_agent.worker.monotonic", side_effect=lambda: clock[0]),
+              patch("notion_agent.worker.datetime", wraps=datetime) as dt_clock,
+              patch.object(worker, "publish_progress", side_effect=idle_progress),
+              patch("notion_agent.worker.asyncio.sleep", side_effect=fake_sleep)):
+            dt_clock.now.return_value = now_dt
+            with self.assertRaises(asyncio.CancelledError):
+                await worker.serve()
+
+        self.assertEqual(timer_after_guard, [None])
+        self.assertTrue(all(tick == 1 and page_id == "page-1" for tick, page_id in scanned_ticks))
+        self.assertTrue(self.store.triggered("page-1", "cold-after-guard", "Codex"))
+        self.assertEqual(worker._last_cold_comment_scan, 130.0)
+
+    async def test_earlier_ready_card_is_not_delayed_by_slow_later_card_in_same_batch(self):
+        self.add_card("page-2", "demo")
+        first = self.incoming("@codex 立刻处理第一张卡", "fast-first")
+        release_second = threading.Event()
+        second_started = threading.Event()
+        first_runner_started = asyncio.Event()
+
+        def list_comments(page_id):
+            if page_id == "page-1":
+                return [first]
+            second_started.set()
+            if not release_second.wait(5):
+                raise NotionError("slow card timed out")
+            return []
+
+        async def tracking_runner(cfg, run, store):
+            if run["page_id"] == "page-1":
+                first_runner_started.set()
+            await self.fake_runner(cfg, run, store)
+
+        self.notion.list_comments = list_comments
+        worker = Worker(self.config, self.notion, self.store, tracking_runner)
+        rows = self.notion.query(self.config.machine_id, status=None)
+        scan = asyncio.create_task(worker.scan_comments(rows, background=True))
+        try:
+            self.assertTrue(await asyncio.to_thread(second_started.wait, 2))
+            # page-1 must start executing BEFORE slow page-2 finishes reading comments.
+            await asyncio.wait_for(first_runner_started.wait(), 2)
+            self.assertFalse(scan.done())
+        finally:
+            release_second.set()
+            await scan
+        for _, job in list(worker.jobs.values()):
+            await job
+        self.assertTrue(self.store.triggered("page-1", "fast-first", "Codex"))
+
 
 class UnitTests(unittest.TestCase):
     def test_service_startup_ignores_execution_table_outage_but_doctor_reports_it(self):
@@ -3619,6 +3855,184 @@ class UnitTests(unittest.TestCase):
             }, "2026-12-10T04:05:00+00:00"),
             "任务需要你处理，请查看回复 · 接单等待 26 分钟 · 结果回写重试 3 次（等待 4 分钟）",
         )
+
+    def test_notion_request_retries_reads_on_network_and_5xx_but_never_retries_mutations(self):
+        notion = Notion("fake", "tasks")
+        calls = []
+
+        def flaky_reads(req, timeout):
+            calls.append((req.get_method(), req.full_url, timeout))
+            n = len(calls)
+            if n == 1:
+                raise urllib.error.URLError("connection reset")
+            if n == 2:
+                raise http.client.IncompleteRead(b"partial")
+            if n == 3:
+                return io.BytesIO(b'{"ok": "get"}')
+            if n == 4:
+                raise TimeoutError("timed out")
+            if n == 5:
+                raise urllib.error.HTTPError(req.full_url, 502, "Bad Gateway", {}, None)
+            return io.BytesIO(b'{"results": [], "has_more": false}')
+
+        with patch("notion_agent.notion.urllib.request.urlopen", side_effect=flaky_reads), \
+                patch("notion_agent.notion.time.sleep"):
+            self.assertEqual(notion.request("GET", "pages/page-1"), {"ok": "get"})
+            self.assertEqual(notion.request("POST", "data_sources/tasks/query", {}), {"results": [], "has_more": False})
+        self.assertEqual(len(calls), 6)
+        self.assertTrue(all(timeout == READ_TIMEOUT_SECONDS for _, _, timeout in calls))
+
+        # Fast network error exhausts 2 retries (3 total attempts); timeout allows at most 1 retry (2 total attempts).
+        reset_attempts = []
+        def always_reset(req, timeout):
+            reset_attempts.append(timeout)
+            raise urllib.error.URLError("connection reset")
+
+        with patch("notion_agent.notion.urllib.request.urlopen", side_effect=always_reset), \
+                patch("notion_agent.notion.time.sleep"):
+            with self.assertRaises(NotionError):
+                notion.request("GET", "pages/page-1")
+        self.assertEqual(reset_attempts, [READ_TIMEOUT_SECONDS] * 3)
+
+        timeout_attempts = []
+        def always_timeout(req, timeout):
+            timeout_attempts.append(timeout)
+            raise TimeoutError("timed out")
+
+        with patch("notion_agent.notion.urllib.request.urlopen", side_effect=always_timeout), \
+                patch("notion_agent.notion.time.sleep"):
+            with self.assertRaises(NotionError):
+                notion.request("GET", "pages/page-1")
+        self.assertEqual(timeout_attempts, [READ_TIMEOUT_SECONDS] * 2)
+
+        # Mutations must never retry on network error or 5xx, and keep WRITE_TIMEOUT_SECONDS.
+        for method, path in (("POST", "pages"), ("POST", "comments"), ("PATCH", "pages/page-1")):
+            for err in (urllib.error.URLError("lost"), urllib.error.HTTPError("https://api.notion.com", 502, "Bad Gateway", {}, None)):
+                mut_attempts = []
+                def fail_mut(req, timeout, err=err):
+                    mut_attempts.append(timeout)
+                    raise err
+                with patch("notion_agent.notion.urllib.request.urlopen", side_effect=fail_mut), \
+                        patch("notion_agent.notion.time.sleep"):
+                    with self.assertRaises(NotionError):
+                        notion.request(method, path, {})
+                self.assertEqual(mut_attempts, [WRITE_TIMEOUT_SECONDS])
+
+        # 429 is still retried for mutations and raises NotionRequestRejected once exhausted.
+        rl_attempts = []
+        def rate_limited(req, timeout):
+            rl_attempts.append(timeout)
+            raise urllib.error.HTTPError(req.full_url, 429, "Too Many Requests", {"Retry-After": "1"}, None)
+        with patch("notion_agent.notion.urllib.request.urlopen", side_effect=rate_limited), \
+                patch("notion_agent.notion.time.sleep"):
+            with self.assertRaises(NotionRequestRejected):
+                notion.request("POST", "comments", {})
+        self.assertEqual(len(rl_attempts), 5)
+
+    def test_notion_projects_caches_schema_check_per_source_id(self):
+        notion = Notion("fake", "tasks")
+        good_schema = {"properties": {"项目": {"type": "title"}, "执行机器": {"type": "rich_text"}, "本机目录": {"type": "rich_text"}}}
+        bad_schema = {"properties": {"项目": {"type": "rich_text"}}}
+        schema_calls = []
+        clock = [100.0]
+
+        def fake_request(method, path, body=None):
+            if method == "GET":
+                schema_calls.append(path)
+                return bad_schema if path.endswith("bad") else good_schema
+            return {"results": [], "has_more": False}
+
+        notion.request = fake_request
+        with patch("notion_agent.notion.monotonic", side_effect=lambda: clock[0]):
+            with self.assertRaises(ValueError):
+                notion.projects("bad", "mac")
+            with self.assertRaises(ValueError):
+                notion.projects("bad", "mac")
+            self.assertEqual(schema_calls, ["data_sources/bad", "data_sources/bad"])
+
+            notion.projects("src-1", "mac")
+            notion.projects("src-1", "mac")
+            clock[0] += PROJECTS_SCHEMA_TTL_SECONDS + 1
+            notion.projects("src-1", "mac")
+            notion.projects("src-2", "mac")
+        self.assertEqual(schema_calls, [
+            "data_sources/bad", "data_sources/bad",
+            "data_sources/src-1", "data_sources/src-1", "data_sources/src-2",
+        ])
+
+    def test_notion_projects_detects_live_column_rename_without_silent_zero_projects(self):
+        notion = Notion("fake", "tasks")
+        schema = {"properties": {"项目": {"type": "title"}, "执行机器": {"type": "rich_text"}, "本机目录": {"type": "rich_text"}}}
+        row = {"id": "p1", "properties": {
+            "项目": {"type": "title", "title": rich("app")},
+            "执行机器": {"type": "rich_text", "rich_text": rich("mac")},
+            "本机目录": {"type": "rich_text", "rich_text": rich("/tmp/app")},
+        }}
+        mode = ["normal"]
+        schema_checks = []
+
+        def fake_request(method, path, body=None):
+            if method == "GET":
+                schema_checks.append(path)
+                if mode[0] == "rename_machine":
+                    return {"properties": {"项目": {"type": "title"}, "机器名": {"type": "rich_text"}, "本机目录": {"type": "rich_text"}}}
+                if mode[0] == "empty_renamed":
+                    return {"properties": {"项目名": {"type": "title"}, "执行机器": {"type": "rich_text"}, "本机目录": {"type": "rich_text"}}}
+                return schema
+            if mode[0] == "rename_title":
+                renamed = copy.deepcopy(row)
+                renamed["properties"]["项目名"] = renamed["properties"].pop("项目")
+                return {"results": [renamed], "has_more": False}
+            if mode[0] == "rename_machine":
+                raise NotionRequestRejected("Notion POST data_sources/src/query: HTTP 400")
+            if mode[0] in ("empty", "empty_renamed"):
+                return {"results": [], "has_more": False}
+            return {"results": [copy.deepcopy(row)], "has_more": False}
+
+        notion.request = fake_request
+        with patch("notion_agent.notion.monotonic", return_value=100.0):
+            # Initial fetch populates 1 project and caches schema.
+            self.assertIn("app", notion.projects("src", "mac"))
+            self.assertEqual(len(schema_checks), 1)
+
+            # Renaming "项目" while cache is warm must raise ValueError immediately, never return {}.
+            mode[0] = "rename_title"
+            with self.assertRaisesRegex(ValueError, "项目表字段 项目 必须为 title"):
+                notion.projects("src", "mac")
+
+            # Recover, then rename "执行机器" causing HTTP 400 on query -> re-checks schema and raises clear ValueError.
+            mode[0] = "normal"
+            self.assertIn("app", notion.projects("src", "mac"))
+            mode[0] = "rename_machine"
+            with self.assertRaisesRegex(ValueError, "项目表字段 执行机器 必须为 rich_text"):
+                notion.projects("src", "mac")
+
+            # Recover, then query suddenly returns 0 rows after previously non-empty -> re-checks schema immediately.
+            mode[0] = "normal"
+            self.assertIn("app", notion.projects("src", "mac"))
+            mode[0] = "empty_renamed"
+            with self.assertRaisesRegex(ValueError, "项目表字段 项目 必须为 title"):
+                notion.projects("src", "mac")
+
+            mode[0] = "normal"
+            self.assertIn("app", notion.projects("src", "mac"))
+            mode[0] = "empty"
+            self.assertEqual(notion.projects("src", "mac"), {})
+            count = len(schema_checks)
+            self.assertEqual(notion.projects("src", "mac"), {})
+            self.assertEqual(len(schema_checks), count)
+
+    def test_scan_retry_delay_recovers_fast_on_transient_errors_and_backs_off_on_rejections(self):
+        transient = NotionError("network blip")
+        rejected = NotionRequestRejected("HTTP 429")
+        self.assertEqual([scan_retry_delay(30, n, transient) for n in (1, 2, 3, 4)], [15, 30, 60, 60])
+        self.assertEqual([scan_retry_delay(30, n, rejected) for n in (1, 2, 3, 4)], [60, 120, 240, 300])
+        self.assertEqual(scan_retry_delay(0.01, 1, transient), 1)
+        self.assertEqual(scan_retry_delay(90, 3, transient), 60)
+        self.assertEqual(scan_retry_delay(90, 4, transient), 90)
+        self.assertEqual(scan_retry_delay(30, 1100, transient), 60)
+        self.assertEqual(scan_retry_delay(30, 1100, rejected), 300)
+        self.assertEqual(COLD_COMMENT_SCAN_SECONDS, 300)
 
 
 if __name__ == "__main__":
