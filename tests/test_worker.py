@@ -521,6 +521,8 @@ class WorkerTests(unittest.IsolatedAsyncioTestCase):
             await worker.claim_notice_task
 
     async def test_worktree_toggle_keeps_existing_cards_bound_across_followups_handoffs_and_restart(self):
+        self.store.db.execute("UPDATE metadata SET value=? WHERE key='comments_since'",
+                              ("2026-12-01T00:00:00+00:00",))
         created = self.enable_fake_worktrees(write_config=False)
         projects = self.relation_project()
         self.enable_claude()
@@ -625,6 +627,8 @@ class WorkerTests(unittest.IsolatedAsyncioTestCase):
             await worker.claim_notice_task
 
     async def test_toggled_bound_cards_keep_safety_checks_and_directory_conflict_protection(self):
+        self.store.db.execute("UPDATE metadata SET value=? WHERE key='comments_since'",
+                              ("2026-12-01T00:00:00+00:00",))
         created = self.enable_fake_worktrees(write_config=False)
         projects = self.relation_project()
         projects["project-1"]["workspace_provider"] = "direct"
