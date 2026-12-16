@@ -6,6 +6,7 @@ import inspect
 import logging
 from datetime import datetime, timedelta, timezone
 
+from .lifecycle import CLOSED_STATUSES, is_closed_status
 from .notion import (
     CommentWriteUncertain,
     NotionError,
@@ -24,17 +25,12 @@ from .store import run_triggers, updates_issue_status
 
 log = logging.getLogger(__name__)
 
-CLOSED_STATUSES = frozenset({"完成", "放弃"})
 NOTICE_MAX_UNCERTAIN_CHECKS = 3
 NOTICE_RETRY_DELAY_SECONDS = 60
 NOTICE_LABELS = {
     "claim": "开工通知",
     "reply-notice": "完成通知",
 }
-
-
-def is_closed_status(page):
-    return value(page, "状态") in CLOSED_STATUSES
 
 
 def notice_alerts(run):
@@ -90,6 +86,10 @@ class Delivery:
     def jobs(self):
         return self._worker.jobs
 
+    @property
+    def lifecycle(self):
+        return self._worker.lifecycle
+
     def _now_dt(self):
         return parse_iso(self._now()) or datetime.now(timezone.utc)
 
@@ -124,8 +124,11 @@ class Delivery:
             return
         try:
             page = self.notion.page(run["page_id"])
-            if (page.get("archived") or page.get("in_trash")
-                    or value(page, "最近运行 ID") != run["id"]
+            if page.get("archived") or page.get("in_trash"):
+                return
+            if self.lifecycle.observe_page(page):
+                return
+            if (value(page, "最近运行 ID") != run["id"]
                     or value(page, "状态") != "执行中"
                     or not self._route_matches(page, run)):
                 return
@@ -173,6 +176,8 @@ class Delivery:
         page = self.notion.page(run["page_id"])
         if page.get("archived") or page.get("in_trash"):
             raise NotionError("任务页已删除或移入回收站；本地结果已保留，恢复页面后自动补交")
+        if self.lifecycle.observe_page(page):
+            return
         if not updates_issue_status(run):
             if not self._route_matches(page, run):
                 run.update(phase="hold", error="附属 Agent 执行期间路由变化，请人工对账")
@@ -212,6 +217,8 @@ class Delivery:
             self.store.put(run)
         # Recheck route immediately before transitioning; never overwrite a newer run.
         page = self.notion.page(run["page_id"])
+        if self.lifecycle.observe_page(page):
+            return
         if (value(page, "最近运行 ID") != run["id"] or not self._route_matches(page, run)
                 or value(page, "状态") not in ("执行中", run["target_status"])):
             run.update(phase="hold", error="交付期间路由或状态变化，请人工对账")
@@ -243,13 +250,18 @@ class Delivery:
             run["discussion_id"] = discussion_id
             self.store.put(run)
         if not updates_issue_status(run):
-            if not self._route_matches(self.notion.page(run["page_id"]), run):
+            page = self.notion.page(run["page_id"])
+            if self.lifecycle.observe_page(page):
+                return
+            if not self._route_matches(page, run):
                 run.update(phase="hold", error="附属 Agent 交付期间路由变化，请人工对账")
                 self.store.put(run)
             else:
                 self.complete(run, delivered_at=self._now())
             return
         page = self.notion.page(run["page_id"])
+        if self.lifecycle.observe_page(page):
+            return
         if (value(page, "最近运行 ID") != run["id"] or not self._route_matches(page, run)
                 or value(page, "状态") not in ("执行中", run["target_status"])):
             run.update(phase="hold", error="交付期间路由或状态变化，请人工对账")
@@ -284,6 +296,8 @@ class Delivery:
         reason = run["timeline_uncertain"]
         if updates_issue_status(run):
             page = self.notion.page(run["page_id"])
+            if self.lifecycle.observe_page(page):
+                return
             if (not page.get("archived") and not page.get("in_trash")
                     and value(page, "最近运行 ID") == run["id"]
                     and self._route_matches(page, run)
@@ -353,6 +367,8 @@ class Delivery:
             page = self.notion.page(run["page_id"])
             if page.get("archived") or page.get("in_trash"):
                 raise NotionError("任务页已删除或移入回收站；本地结果已保留，恢复页面后自动补交")
+            if self.lifecycle.observe_page(page):
+                return
             if not self._route_matches(page, run):
                 run.update(phase="hold", error="附属 Agent 交付期间路由变化，请人工对账")
                 self.store.put(run)
@@ -365,6 +381,8 @@ class Delivery:
         page = self.notion.page(run["page_id"])
         if page.get("archived") or page.get("in_trash"):
             raise NotionError("任务页已删除或移入回收站；本地结果已保留，恢复页面后自动补交")
+        if self.lifecycle.observe_page(page):
+            return
         if (value(page, "最近运行 ID") != run["id"] or not self._route_matches(page, run)
                 or value(page, "状态") not in ("执行中", run["target_status"])):
             run.update(phase="hold", error="交付期间路由或状态变化，请人工对账")
@@ -381,19 +399,25 @@ class Delivery:
 
     # --- Independent comment notices (claim & reply-notice) ---
 
-    def schedule_notices(self):
-        self.schedule_claim_notices()
-        self.schedule_reply_notices()
+    def schedule_notices(self, *, page_cache=None):
+        self.schedule_claim_notices(page_cache=page_cache)
+        self.schedule_reply_notices(page_cache=page_cache)
 
-    def schedule_claim_notices(self):
+    def schedule_claim_notices(self, *, page_cache=None):
         if self.claim_notice_task is None or self.claim_notice_task.done():
-            due = self.store.claim_notices_due(self._now())
+            due = [
+                run_id for run_id in self.store.claim_notices_due(self._now())
+                if not self.lifecycle.is_notice_paused(run_id, page_cache=page_cache)
+            ]
             if due:
                 self.claim_notice_task = asyncio.create_task(self.flush_claim_notices(due))
 
-    def schedule_reply_notices(self):
+    def schedule_reply_notices(self, *, page_cache=None):
         if self.reply_notice_task is None or self.reply_notice_task.done():
-            due = self.store.reply_notices_due(self._now())
+            due = [
+                run_id for run_id in self.store.reply_notices_due(self._now())
+                if not self.lifecycle.is_notice_paused(run_id, page_cache=page_cache)
+            ]
             if due:
                 self.reply_notice_task = asyncio.create_task(self.flush_reply_notices(due))
 
@@ -425,20 +449,23 @@ class Delivery:
         return self._notice_run(run_id, "claim")
 
     def _check_notice_page(self, run, kind):
-        page = self.notion.page(run["page_id"])
+        try:
+            page = self.notion.page(run["page_id"])
+        except NotionError as error:
+            return "unknown", error
         if page.get("archived") or page.get("in_trash"):
-            return "unavailable", ""
+            return "unavailable", page
         if is_closed_status(page):
-            return "closed", value(page, "状态")
+            return "closed", page
         if not self._route_matches(page, run):
-            return "unavailable", ""
+            return "unavailable", page
         if kind == "reply-notice" and updates_issue_status(run) and value(page, "最近运行 ID") != run["id"]:
-            return "stale", ""
-        return "open", ""
+            return "stale", page
+        return "open", page
 
     def check_claim_notice_route(self, run):
-        status, _ = self._check_notice_page(run, "claim")
-        return status == "open"
+        state, detail = self._check_notice_page(run, "claim")
+        return ("ok" if state == "open" else state), detail
 
     def _notice_payload(self, run, kind, operation):
         if kind == "claim":
@@ -486,6 +513,10 @@ class Delivery:
         label = NOTICE_LABELS[kind]
         done = self._notice_done_fn(kind)
         defer = self._notice_defer_fn(kind)
+        stored = run_ref if run_ref is not None else self.store.get(run_id)
+        if stored and self.lifecycle.is_closed(stored["page_id"]):
+            done(run_id)
+            return
         err_text = f"{type(error).__name__}: {error}"
         if isinstance(error, CommentWriteUncertain):
             current = self._notice_run(run_id, kind, run_ref=run_ref)
@@ -539,8 +570,10 @@ class Delivery:
         def persist():
             current = self._notice_run(run_id, kind, run_ref=run_ref)
             # A newer run's identical notice must not become the receipt of an older attempt.
-            if not current or current["phase"] == "hold":
+            if not current or current["phase"] in ("hold", "stopping"):
                 raise NotionError(f"{label}所属运行已变化")
+            if not operation.get("comment_id") and self.lifecycle.should_skip_notice(current):
+                raise NotionError(f"任务已关闭，取消发送{label}")
             operations = current.setdefault("comment_operations", {})
             saved_op = copy.deepcopy(operation)
             if saved_op.get("comment_id"):
@@ -562,6 +595,9 @@ class Delivery:
         done = self._notice_done_fn(kind)
         run = self._notice_run(run_id, kind, run_ref=run_ref)
         if run is None:
+            done(run_id)
+            return None, None
+        if self.lifecycle.should_skip_notice(run):
             done(run_id)
             return None, None
         if run["phase"] == "hold":
@@ -591,20 +627,21 @@ class Delivery:
             if run is None:
                 return
             if verified_page is None:
-                state, status_name = self._check_notice_page(run, kind)
+                state, detail = self._check_notice_page(run, kind)
+                if state == "unknown":
+                    log.warning("完成通知 %s 暂无法核对卡片状态，保留队列待下轮核对：%s", run_id, detail)
+                    return
                 if state == "closed":
-                    self._stop_notice(run_id, kind, f"卡片已关闭（{status_name}），停止通知", run_ref=run_ref)
-                    log.info("完成通知 %s 跳过：卡片已关闭（%s）", run_id, status_name)
+                    self.lifecycle.handle_closed_page(detail)
+                    done(run_id)
                     return
                 if state == "stale":
                     done(run_id)
                     return
                 if state != "open":
                     raise NotionError("任务页不可用或路由已变化")
-            elif is_closed_status(verified_page):
-                status_name = value(verified_page, "状态")
-                self._stop_notice(run_id, kind, f"卡片已关闭（{status_name}），停止通知", run_ref=run_ref)
-                log.info("完成通知 %s 跳过：卡片已关闭（%s）", run_id, status_name)
+            elif self.lifecycle.observe_page(verified_page):
+                done(run_id)
                 return
             message, display_name, discussion_id = self._notice_payload(run, kind, operation)
             persist = self._make_notice_persist(run_id, kind, operation, run_ref=run_ref)
@@ -619,10 +656,13 @@ class Delivery:
         run, operation = self._check_preconditions(run_id, kind)
         if run is None:
             return
-        state, status_name = await asyncio.to_thread(self._check_notice_page, copy.deepcopy(run), kind)
+        state, detail = await asyncio.to_thread(self._check_notice_page, copy.deepcopy(run), kind)
+        if state == "unknown":
+            log.warning("%s %s 暂无法核对卡片状态，保留队列待下轮核对：%s", NOTICE_LABELS[kind], run_id, detail)
+            return
         if state == "closed":
-            self._stop_notice(run_id, kind, f"卡片已关闭（{status_name}），停止通知")
-            log.info("%s %s 跳过：卡片已关闭（%s）", NOTICE_LABELS[kind], run_id, status_name)
+            self.lifecycle.handle_closed_page(detail)
+            done(run_id)
             return
         if state == "stale":
             done(run_id)

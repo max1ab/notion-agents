@@ -417,11 +417,18 @@ class DeliveryAndNotificationTests(unittest.IsolatedAsyncioTestCase):
                 legacy = self.seed_legacy_csr_trap_inst_run(
                     target_status="待我验收", card_status=closed_status, remote_comment_present=False
                 )
+                body_writes = []
+                self.notion.append_timeline_entry = lambda *a, **kw: body_writes.append((a, kw))
                 await Worker(self.config, self.notion, self.store, self.ready_runner).once()
+                saved = self.store.get(legacy["id"])
                 self.assertEqual(value(self.notion.p, "状态"), closed_status)
-                self.assertEqual(self.store.get(legacy["id"])["phase"], "hold")
+                self.assertEqual(saved["phase"], "complete")
+                self.assertEqual(saved["closed_status"], closed_status)
+                self.assertIn(closed_status, saved["resolution"])
+                self.assertEqual(body_writes, [])
                 self.assertEqual(self.notion.posts, [])
-                self.assertEqual(self.store.reply_notices_due("9999-12-31T00:00:00+00:00"), [])
+                self.assertEqual(self.store.claim_notice_run_ids(), [])
+                self.assertEqual(self.store.reply_notice_run_ids(), [])
 
     async def test_closed_card_stops_pending_claim_and_reply_notices(self):
         for closed_status in ("完成", "放弃"):
@@ -504,6 +511,173 @@ class DeliveryAndNotificationTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(len(entries), 1)
             self.assertIn("reply-notice", saved["comment_operations"])
             self.assertTrue(saved["comment_operations"]["reply-notice"].get("comment_id"))
+
+    async def test_close_then_reopen_does_not_resend_old_claim_or_reply_notices(self):
+        for closed_status in ("完成", "放弃"):
+            with self.subTest(closed_status=closed_status):
+                self.tearDown()
+                self.setUp()
+                self.notion.claim_fault = "dropped"
+                self.notion.reply_fault = "dropped"
+                await self.notice_first_worker().once()
+                first_run, = self.store.all()
+                self.assertEqual(first_run["phase"], "complete")
+                self.assertEqual(value(self.notion.p, "状态"), "待我验收")
+
+                # Perform 1 uncertain reconcile check while open, then close the card.
+                self.restart()
+                self.claim_notices_due()
+                self.reply_notices_due()
+                await Worker(self.config, self.notion, self.store, self.ready_runner).once()
+                mid = self.store.get(first_run["id"])
+                self.assertEqual(mid["comment_operations"]["claim"]["uncertain_reconcile_checks"], 1)
+                self.assertEqual(mid["comment_operations"]["reply-notice"]["uncertain_reconcile_checks"], 1)
+
+                # Close card -> restart -> reconcile cleans both outboxes and stops old notices.
+                self.notion.update("page-1", status=closed_status)
+                self.notion.p["last_edited_time"] = "2026-12-16T09:00:00.000Z"
+                self.restart()
+                posts_before = len(self.notion.posts)
+                get_before = self.notion.comment_get_calls
+                await Worker(self.config, self.notion, self.store, self.ready_runner).once()
+                self.assertEqual(len(self.notion.posts), posts_before)
+                self.assertEqual(self.notion.comment_get_calls, get_before)
+                self.assertEqual(self.store.claim_notice_run_ids(), [])
+                self.assertEqual(self.store.reply_notice_run_ids(), [])
+                closed_saved = self.store.get(first_run["id"])
+                self.assertTrue(closed_saved["comment_operations"]["claim"]["notice_stopped"])
+                self.assertTrue(closed_saved["comment_operations"]["reply-notice"]["notice_stopped"])
+
+                # Reopen card -> restart -> old notices must NEVER be resent or reconciled.
+                self.notion.update("page-1", status="待我验收")
+                self.notion.p["last_edited_time"] = "2099-01-01T00:05:00.000Z"
+                self.restart()
+                await Worker(self.config, self.notion, self.store, self.ready_runner).once()
+                self.assertEqual(len(self.notion.posts), posts_before)
+                self.assertEqual(self.store.claim_notice_run_ids(), [])
+                self.assertEqual(self.store.reply_notice_run_ids(), [])
+                self.assertNotIn("comment_id", self.store.get(first_run["id"])["comment_operations"]["claim"])
+                self.assertNotIn("comment_id", self.store.get(first_run["id"])["comment_operations"]["reply-notice"])
+
+                # A fresh post-reopen @codex comment runs normally and gets its own new notices.
+                new_comment = {
+                    "id": "reopen-human-1",
+                    "discussion_id": "reopen-thread",
+                    "created_time": "2099-01-01T00:10:00Z",
+                    "created_by": {"id": "user-1", "type": "person"},
+                    "rich_text": rich("@codex 重开后的新任务"),
+                }
+                self.notion.incoming_comments = [new_comment]
+                self.notion.remote.append({**new_comment, "page": "page-1"})
+                await self.notice_first_worker().once()
+                runs = self.store.all()
+                self.assertEqual(len(runs), 2)
+                self.assertEqual(self.calls, 2)
+                self.assertTrue(runs[1]["comment_operations"]["claim"].get("comment_id"))
+                self.assertTrue(runs[1]["comment_operations"]["reply-notice"].get("comment_id"))
+
+    async def test_reply_notice_unknown_status_pauses_then_resumes_preserving_count(self):
+        # Card 1: open run with reply-notice after 1 uncertain check.
+        self.notion.reply_fault = "dropped"
+        await self.notice_first_worker().once()
+        run1, = self.store.all()
+        self.restart()
+        self.reply_notices_due()
+        await Worker(self.config, self.notion, self.store, self.ready_runner).once()
+        self.assertEqual(self.store.get(run1["id"])["comment_operations"]["reply-notice"]["uncertain_reconcile_checks"], 1)
+
+        # Card 2 (control): open card with pending reply-notice that should succeed unaffected.
+        card2 = copy.deepcopy(page())
+        card2["id"] = "page-2"
+        self.notion.extra_pages["page-2"] = card2
+        self.notion.update("page-2", status="待我验收", run_id="run-2")
+        self.store.put(
+            {
+                "id": "run-2",
+                "page_id": "page-2",
+                "phase": "complete",
+                "primary": True,
+                "updates_issue_status": True,
+                "agent": "Codex",
+                "machine": "test-machine",
+                "started_at": "2026-12-16T04:00:00+00:00",
+                "ended_at": "2026-12-16T04:01:00+00:00",
+                "target_status": "待我验收",
+                "snapshot": {"title": "控制卡", "project": "demo", "agent": "Codex"},
+                "project_settings": {"path": str(self.root)},
+                "workspace": str(self.root),
+                "reply_notice": "已将回复写入正文「对话记录」。",
+                "comment_operations": {"reply-notice": {"target_discussion_id": None}},
+            },
+            reply_notice=True,
+        )
+
+        # Make page-1 unreadable (unknown status), restart, and run once().
+        self.notion.missing.add("page-1")
+        self.restart()
+        self.reply_notices_due()
+        get_before = self.notion.comment_get_calls
+        worker = Worker(self.config, self.notion, self.store, self.ready_runner)
+        await worker.once()
+
+        # page-1 paused intact (still immediately due, count still 1, no comment calls); page-2 delivered!
+        self.assertIn(run1["id"], self.store.reply_notices_due("2000-01-01T00:00:00+00:00"))
+        self.assertEqual(self.store.get(run1["id"])["comment_operations"]["reply-notice"]["uncertain_reconcile_checks"], 1)
+        self.assertEqual(self.store.get("run-2")["comment_operations"]["reply-notice"]["comment_id"], "remote-3")
+        self.assertNotIn("run-2", self.store.reply_notice_run_ids())
+
+        # Direct send_reply_notice on unreadable page-1 also pauses without deleting, deferring, or incrementing.
+        get_after_p2 = self.notion.comment_get_calls
+        await worker.send_reply_notice(run1["id"])
+        self.assertEqual(self.notion.comment_get_calls, get_after_p2)
+        self.assertIn(run1["id"], self.store.reply_notices_due("2000-01-01T00:00:00+00:00"))
+        self.assertEqual(self.store.get(run1["id"])["comment_operations"]["reply-notice"]["uncertain_reconcile_checks"], 1)
+        self.assertGreater(get_after_p2, get_before)
+
+        # Once page-1 becomes readable & open again, checks resume at 2/3 then 3/3 (count preserved across restarts!).
+        self.notion.missing.discard("page-1")
+        self.restart()
+        await Worker(self.config, self.notion, self.store, self.ready_runner).once()
+        self.assertEqual(self.store.get(run1["id"])["comment_operations"]["reply-notice"]["uncertain_reconcile_checks"], 2)
+
+        self.restart()
+        self.reply_notices_due()
+        with self.assertLogs("notion_agent.delivery", level="ERROR") as logs:
+            await Worker(self.config, self.notion, self.store, self.ready_runner).once()
+        self.assertTrue(any("告警" in msg and "3/3" in msg for msg in logs.output))
+        final_op = self.store.get(run1["id"])["comment_operations"]["reply-notice"]
+        self.assertEqual(final_op["uncertain_reconcile_checks"], 3)
+        self.assertTrue(final_op["uncertain_exhausted"])
+        self.assertTrue(final_op["notice_stopped"])
+        self.assertEqual(self.store.reply_notice_run_ids(), [])
+
+    async def test_reply_notice_unknown_status_then_closed_cleans_up_on_restart_without_posting(self):
+        self.notion.reply_fault = "dropped"
+        await self.notice_first_worker().once()
+        run1, = self.store.all()
+        self.assertIn(run1["id"], self.store.reply_notice_run_ids())
+
+        # Round 1: unreadable -> paused intact in reply_notice_outbox.
+        self.notion.missing.add("page-1")
+        self.restart()
+        self.reply_notices_due()
+        posts_before = len(self.notion.posts)
+        get_before = self.notion.comment_get_calls
+        await Worker(self.config, self.notion, self.store, self.ready_runner).once()
+        self.assertIn(run1["id"], self.store.reply_notices_due("2000-01-01T00:00:00+00:00"))
+        self.assertEqual(len(self.notion.posts), posts_before)
+        self.assertEqual(self.notion.comment_get_calls, get_before)
+
+        # Round 2: readable & closed (放弃) after restart (even with future next_at) -> reconcile cleans outbox immediately.
+        self.notion.missing.discard("page-1")
+        self.notion.update("page-1", status="放弃")
+        self.store.defer_reply_notice(run1["id"], "2099-01-01T00:00:00+00:00")
+        self.restart()
+        await Worker(self.config, self.notion, self.store, self.ready_runner).once()
+        self.assertEqual(self.store.reply_notice_run_ids(), [])
+        self.assertEqual(len(self.notion.posts), posts_before)
+        self.assertEqual(self.notion.comment_get_calls, get_before)
+        self.assertTrue(self.store.get(run1["id"])["comment_operations"]["reply-notice"]["notice_stopped"])
 
 
 if __name__ == "__main__":

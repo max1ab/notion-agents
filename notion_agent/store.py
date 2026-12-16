@@ -176,6 +176,7 @@ class Store:
             args.append(page_id)
         if outstanding:
             conditions.append("json_extract(data, '$.notice.comment_id') IS NULL")
+            conditions.append("json_extract(data, '$.notice.suppressed') IS NULL")
         where = " WHERE " + " AND ".join(conditions) if conditions else ""
         rows = self.db.execute(query + where + " ORDER BY rowid", args)
         return [dict(json.loads(data), status=status) for status, data in rows]
@@ -253,9 +254,37 @@ class Store:
                                 "ON CONFLICT(channel, key) DO UPDATE SET page_id=excluded.page_id, run_id=excluded.run_id, next_at=''",
                                 (channel, key, run["page_id"], run["id"]))
 
+    def claim_notice_run_ids(self):
+        return [row[0] for row in self.db.execute("SELECT run_id FROM claim_notice_outbox ORDER BY rowid")]
+
+    def reply_notice_run_ids(self):
+        return [row[0] for row in self.db.execute("SELECT run_id FROM reply_notice_outbox ORDER BY rowid")]
+
     def claim_notices_due(self, current):
         return [row[0] for row in self.db.execute("SELECT run_id FROM claim_notice_outbox WHERE next_at <= ? ORDER BY rowid",
                                                   (current,))]
+
+    def clear_card_background(self, page_id: str, reason: str = ""):
+        with self.db:
+            self.db.execute("DELETE FROM stats_outbox WHERE page_id=?", (page_id,))
+            self.db.execute(
+                "DELETE FROM claim_notice_outbox WHERE run_id IN (SELECT id FROM runs WHERE page_id=?)",
+                (page_id,),
+            )
+            self.db.execute(
+                "DELETE FROM reply_notice_outbox WHERE run_id IN (SELECT id FROM runs WHERE page_id=?)",
+                (page_id,),
+            )
+            self.db.execute("DELETE FROM network_retries WHERE scope='card' AND target_id=?", (page_id,))
+            self.db.execute(
+                "UPDATE comment_steers SET data=json_set(data, '$.notice.suppressed', json('true'), "
+                "'$.notice.stopped_reason', ?) WHERE page_id=? AND json_extract(data, '$.notice.comment_id') IS NULL",
+                (reason, page_id),
+            )
+            self.db.execute(
+                "UPDATE comment_steers SET status='closed' WHERE page_id=? AND status IN ('pending', 'followup')",
+                (page_id,),
+            )
 
     def defer_claim_notice(self, run_id, next_at):
         with self.db:
