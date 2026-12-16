@@ -49,6 +49,7 @@ class ExecutionWriteUncertain(NotionError):
 
 TIMING_PROPERTIES = {"最近耗时（秒）": "latest_seconds", "累计耗时（秒）": "total_seconds", "执行次数": "execution_count"}
 PROJECTS_REQUIRED_FIELDS = (("项目", "title"), ("执行机器", "rich_text"), ("本机目录", "rich_text"))
+PROJECTS_WORKTREE_FIELD = "Worktree"
 PROJECTS_SCHEMA_TTL_SECONDS = 300
 READ_TIMEOUT_SECONDS = 15
 WRITE_TIMEOUT_SECONDS = 30
@@ -198,6 +199,15 @@ def project_key(page):
             return ""
         return links[0]["id"]
     return value(page, "项目")
+
+
+def project_worktree_provider(properties):
+    if PROJECTS_WORKTREE_FIELD not in properties:
+        return None
+    prop = properties[PROJECTS_WORKTREE_FIELD]
+    if not isinstance(prop, dict) or prop.get("type") != "checkbox" or not isinstance(prop.get("checkbox"), bool):
+        raise ValueError(f"项目表字段 {PROJECTS_WORKTREE_FIELD} 必须为 checkbox")
+    return "worktree" if prop["checkbox"] else "direct"
 
 
 def _read_body(notion, page_id, *, allow_images=False, start_index=1, source="body"):
@@ -403,6 +413,9 @@ class Notion:
             if schema.get(name, {}).get("type") != kind:
                 self._projects_schema_checked = None
                 raise ValueError(f"项目表字段 {name} 必须为 {kind}")
+        if PROJECTS_WORKTREE_FIELD in schema and schema[PROJECTS_WORKTREE_FIELD].get("type") != "checkbox":
+            self._projects_schema_checked = None
+            raise ValueError(f"项目表字段 {PROJECTS_WORKTREE_FIELD} 必须为 checkbox")
         self._projects_schema_checked = (source_id, monotonic())
 
     def _projects_schema_fresh(self, source_id):
@@ -434,6 +447,11 @@ class Notion:
                     if props.get(name, {}).get("type") != kind:
                         self._projects_schema_checked = None
                         raise ValueError(f"项目表字段 {name} 必须为 {kind}")
+                try:
+                    worktree_provider = project_worktree_provider(props)
+                except ValueError:
+                    self._projects_schema_checked = None
+                    raise
                 if value(row, "执行机器") != machine_id:
                     continue
                 name = value(row, "项目").strip()
@@ -443,6 +461,8 @@ class Notion:
                 entry = {"path": path, "notion_page_id": row["id"],
                          "notion_last_edited_time": row.get("last_edited_time"),
                          "name": name, "machine_id": value(row, "执行机器")}
+                if worktree_provider is not None:
+                    entry["workspace_provider"] = worktree_provider
                 if not path or not Path(path).expanduser().is_absolute():
                     entry["error"] = "Notion 项目配置需要填写本机绝对目录"
                 if not by_id and name in projects:

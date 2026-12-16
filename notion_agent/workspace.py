@@ -20,7 +20,11 @@ def project_path(project):
     raise ValueError(f"项目目录不存在：{path}")
 
 
-def provider(root):
+def provider(root, project=None):
+    if project is not None and (mode := project.get("workspace_provider")) is not None:
+        if mode not in ("direct", "worktree"):
+            raise ValueError("项目配置的 workspace_provider 必须为 direct 或 worktree")
+        return mode
     config = root / ".notion-agent.toml"
     try:
         data = tomllib.loads(config.read_text(encoding="utf-8"))
@@ -36,10 +40,13 @@ def provider(root):
     return settings.get("provider", "direct")
 
 
-def plan(project, state_dir, page_id):
+def plan(project, state_dir, page_id, *, mode=None):
     """Resolve the execution directory without creating it or changing Git state."""
     root = project_path(project)
-    mode = provider(root)
+    if mode is None:
+        mode = provider(root, project)
+    elif mode not in ("direct", "worktree"):
+        raise ValueError("工作区模式必须为 direct 或 worktree")
     result = {"project_root": str(root), "workspace": str(root), "workspace_provider": mode}
     if mode == "worktree":
         key = hashlib.sha256(page_id.replace("-", "").lower().encode()).hexdigest()[:24]

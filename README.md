@@ -50,8 +50,9 @@ Add a row to `Agent 项目配置` (project settings).
 | 项目 | Atlas API | Project name |
 | 执行机器 | macbook | Must match this worker's `machine_id` |
 | 本机目录 | `/absolute/path/to/repo` | Existing directory on that machine |
+| Worktree (optional) | `✓` / unchecked | Checkbox; when checked, each new card runs in its own Git worktree |
 
-On each task, select one project using the `项目` relation. The worker uses the linked page ID, so renames and duplicate project names are safe. It reads the machine, working directory, and instructions from that page. If the projects database becomes unavailable, the worker pauses new claims until it can read the routing information again.
+On each task, select one project using the `项目` relation. The worker uses the linked page ID, so renames and duplicate project names are safe. It reads the machine, working directory, optional `Worktree` mode, and instructions from that page. If the projects database becomes unavailable, the worker pauses new claims until it can read the routing information again. Toggling `Worktree` takes effect on the next poll without restarting the worker.
 
 For older boards with project and machine dropdowns, leave `projects_data_source_id` empty and configure local paths under `[projects]` or use the CLI. Only these boards need `register` to sync dropdown options.
 
@@ -100,7 +101,7 @@ For manual work, select `None` or a human assignee. You can leave the assignee b
 
 ### Projects, instructions, and sub-items
 
-Both code and research tasks run directly in the configured directory, including directories with uncommitted changes and non-Git projects. The scheduler uses the current checkout. Authorize commits, pushes, and merges explicitly in the current request.
+Both code and research tasks run directly in the configured directory by default, including directories with uncommitted changes and non-Git projects. The scheduler uses the current checkout unless per-project Git worktrees are enabled. Authorize commits, pushes, and merges explicitly in the current request.
 
 Use the project page body for persistent instructions, up to 64,000 UTF-8 bytes. The worker saves a copy in `project-instructions.txt` for each run. Codex receives developer instructions, Claude Code receives an appended system prompt, and agy receives the instructions before the task text. If the instructions change during a read or fail to load, the worker defers the run. Set `agent_guide_page_id` to include a shared workspace guide such as `Agent.md`, saved as `workspace-guide.txt`.
 
@@ -109,6 +110,28 @@ Enable Notion sub-items on the board to use parent tasks. Run `doctor` to check 
 - A child inherits each missing project, assignee, or type from the nearest ancestor with a value. Set the assignee to `None` to handle a child yourself.
 - Each new run and follow-up receives the direct parent's current title, body, and link. More distant ancestors supply configuration only.
 - Each child has its own status, comments, delegation settings, and review. Give it a body and move it to `待办`, or dispatch it by comment. Closing the parent leaves its children independent.
+
+### Per-project Git worktrees
+
+To run multiple cards concurrently on the same Git repository, point `本机目录` to the Git repository root and ensure `git` is available on `PATH`. Add the optional `Worktree` checkbox property to `Agent 项目配置` (see [the board schema](notion/board.json)):
+
+- **Toggle directly in Notion**: When the `Worktree` column exists in `Agent 项目配置`, checking it gives each newly claimed card its own Git worktree so different cards on the same project can run in parallel. Leaving it unchecked runs new cards serially in the project directory. No file in the repository and no worker restart are required; changes apply on the next poll.
+- **Precedence and `.notion-agent.toml` fallback**: When the `Worktree` column is present in `Agent 项目配置`, it **takes precedence over** `.notion-agent.toml` (`checked` → `worktree`, `unchecked` → `direct`). When the column is absent, or when using local `[projects]` in `config.toml`, the worker falls back to `<project-root>/.notion-agent.toml`:
+
+```toml
+[workspace]
+provider = "worktree"
+```
+
+Omitting `.notion-agent.toml` or setting `provider = "direct"` uses direct-directory mode.
+
+- **Worktree lifecycle**: After the claim is confirmed in Notion, the worker creates one branch and directory per card from the repository's current committed `HEAD`, named `notion-agent/<card-key>` and `<state_dir>/worktrees/<card-key>`. Uncommitted changes, untracked files (such as `.env`), and local dependencies from the main checkout are not copied automatically. The run summary shows the branch, and `对话记录` records the worktree path and base commit. Worktrees and branches are kept after delivery (including after moving the card to `完成`); keep them if you plan to continue the session or run `explain`.
+- **First-claim binding and safety**: Toggling `Worktree` (or `.notion-agent.toml`) only affects cards being claimed for the first time (or retrying after a prelaunch failure before any worktree or session was created). Existing cards keep their first-bound directory and mode across follow-up comments, multi-agent mentions, automatic handoffs, and worker restarts. Path, symlink, and branch verification remain enforced: changing a card's project or `本机目录`, moving/deleting a bound worktree, or switching its branch stops the turn for review. The same card always runs serially, and direct-mode cards still serialize against worktree cards on the same project or overlapping directories.
+- **Migrating existing `.notion-agent.toml` worktree projects without accidentally disabling worktree**: Adding a new checkbox column in Notion initializes every existing row to **unchecked (`false`)**. Because the Notion `Worktree` column takes precedence over `.notion-agent.toml`, any project previously enabled via `.notion-agent.toml` will immediately switch newly claimed cards to direct mode until its box is checked. To migrate safely:
+  1. List all projects currently configured with `provider = "worktree"` in `.notion-agent.toml`.
+  2. Pause the worker (or ensure no new `待办` cards for those projects are waiting to be claimed during the schema edit).
+  3. Add the `Worktree` checkbox column to `Agent 项目配置` and **immediately check `Worktree`** on every project that should stay in worktree mode before resuming claims or moving new cards to `待办`.
+  4. Run `python3 -m notion_agent doctor` to confirm the schema check passes. Already-bound worktree cards keep using their existing worktrees regardless of the toggle; once all machines run the updated worker, you can remove `.notion-agent.toml` if no longer needed.
 
 ### Images and other content
 
@@ -134,7 +157,7 @@ Comments can dispatch work in open statuses (`草稿`, `待办`, `执行中`, `�
 
 ### Scheduling and duplicate prevention
 
-- Each poll processes comments before to-do cards from the same query. Projects with separate, non-overlapping directories can run concurrently. Work in the same project, the same resolved directory, or nested directories runs serially. Waiting cards retain their status.
+- Each poll processes comments before to-do cards from the same query. Projects with separate, non-overlapping directories can run concurrently, and worktree-enabled projects can run multiple cards concurrently in isolated worktrees. Direct-mode work in the same project, the same resolved directory, or nested directories runs serially (including against worktree cards on the same project), and the same card always runs serially. Waiting cards retain their status.
 - Mention several agents to queue them in order. Each agent runs once per comment. Consecutive pending comments for the same agent on a card can be combined into one turn, with a separate receipt for each comment.
 - SQLite stores receipts by comment ID and agent. Once a comment has triggered an agent, use a new comment for another request. The worker filters bot replies and its own posted comments, including replies attributed to a personal token.
 - The first initialization sets a cutoff for historical comments. The worker picks up later comments posted while it was offline. It skips comment scans on `完成` and `放弃` cards during both `run` and `once`, and records a per-card cutoff when a previously closed card is reopened so new `@` instructions work without replaying older `@` mentions from the closed period. Parent and child cards still schedule independently based on their own statuses.
@@ -285,12 +308,12 @@ python3 -m notion_agent status
 python3 -m notion_agent logs RUN_ID
 ```
 
-The default state directory is `.state/`. SQLite uses DELETE journal mode. Each `.state/runs/<run-id>/` directory contains the task snapshot, prompt, structured events, stderr, and final answer. The agent's work stays in the project directory.
+The default state directory is `.state/`. SQLite uses DELETE journal mode. Each `.state/runs/<run-id>/` directory contains the task snapshot, prompt, structured events, stderr, and final answer. The agent's work stays in the run's working directory (the project directory or the card's worktree).
 
 - The worker saves a claim locally, confirms the status and `最近运行 ID` (latest run ID) in Notion, then starts the CLI. It saves the answer locally before posting the conversation entry, optional comment notice, and final status. Set `comments = false` to turn off start and completion notices.
 - On a lost write response, the worker checks receipts and resumes missing blocks. An unconfirmed delivery blocks that issue while other projects can proceed. Manual changes to the run ID, routing, or status can put the run on `hold` for review.
 - Read requests have a 15-second timeout. Transient network errors and server errors get up to two retries, timeouts up to one. Scan backoff is capped at 60 seconds for temporary errors and 300 seconds for rate limits or explicit rejections.
-- On `SIGINT` or `SIGTERM`, the worker stops accepting work, terminates active agent process groups, and keeps pending results for recovery. On restart it checks the PID and process start time. A surviving process or a crash between launch and PID storage can block new claims. An interrupted run with a confirmed exit is preserved for review.
+- On `SIGINT` or `SIGTERM`, the worker stops accepting work, terminates active agent process groups, and keeps pending results for recovery. On restart it checks the PID and process start time. A surviving process, a crash between launch and PID storage, or an interruption during Git worktree creation can block new claims in `hold` until reviewed. An interrupted run with a confirmed exit is preserved for review.
 - Keep a unique machine ID and a separate persistent state directory per machine. Run one worker per machine and board. Local locks protect against duplicate workers on a host. Notion status changes provide no cross-machine locking.
 
 To inspect a session manually, stop the worker first and check the card. Use `codex exec resume SESSION_ID`, `claude --resume SESSION_ID`, or `agy --conversation SESSION_ID`. A manually resumed session runs independently of the worker.

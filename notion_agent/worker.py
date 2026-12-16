@@ -22,6 +22,7 @@ from .notion import (
     assignee_property,
     value,
     project_key,
+    project_worktree_provider,
     text_of,
     NotionError,
     NotionRequestRejected,
@@ -136,6 +137,15 @@ def no_session_created(run):
             and "claim" in run.get("comment_operations", {})
             and (run.get("error") or "").startswith(("NotionError: Notion GET users/me: ",
                                                       "NotionRequestRejected: Notion GET users/me: ")))
+
+
+def bound_workspace_run(history):
+    """Return the run that binds this card's workspace mode and directory, if any."""
+    bound = next((r for r in reversed(history) if r.get("workspace_ready")), None)
+    if bound is not None:
+        return bound
+    return next((r for r in reversed(history)
+                 if not r.get("workspace_branch") and not no_session_created(r)), None)
 
 
 def comment_during_run(comment, run, since):
@@ -549,13 +559,32 @@ class Worker:
         return ("direct_parent" in page and page["properties"]["项目"].get("type") == "relation"
                 and not any(link["id"] in self.config.projects for link in value(page, "项目")))
 
+    def plan_workspace(self, page, project, *, history=None):
+        if history is None:
+            history = self.store.history(page["id"])
+        bound = bound_workspace_run(history)
+        if bound is None:
+            return workspace.plan(project, self.config.state_dir, page["id"])
+        bound_mode = "worktree" if bound.get("workspace_ready") else "direct"
+        planned = workspace.plan(project, self.config.state_dir, page["id"], mode=bound_mode)
+        project_id = project_key(page)
+        if bound_mode == "worktree":
+            if (bound["snapshot"]["project"] != project_id
+                    or not workspace.same_workspace(bound, planned)
+                    or bound.get("workspace_branch") != planned.get("workspace_branch")):
+                raise ValueError("本卡已绑定 worktree，项目或工作区目录已变化；请恢复原配置或另建任务卡")
+            planned.update(workspace_ready=True, workspace_base=bound["workspace_base"])
+        elif bound["snapshot"]["project"] != project_id or not workspace.same_workspace(bound, planned):
+            raise ValueError("本卡已绑定直接目录，项目或工作区目录已变化；请恢复原配置或另建任务卡")
+        return planned
+
     def project_busy(self, page, planned=None):
         if not self.jobs:
             return False
         key = project_key(page)
         if planned is None and (project := self.config.projects.get(key)):
             try:
-                planned = workspace.plan(project, self.config.state_dir, page["id"])
+                planned = self.plan_workspace(page, project)
             except ValueError:
                 pass  # Normal validation handles an unusable project path.
         for run, _ in self.jobs.values():
@@ -580,7 +609,8 @@ class Worker:
 
     def candidate(self, page, trigger_agent=None):
         # Checked first: a human edit to a waiting issue must never be rejected back to draft.
-        if any(r["phase"] != "complete" for r in self.store.history(page["id"])):
+        history = self.store.history(page["id"])
+        if any(r["phase"] != "complete" for r in history):
             return WAITING
         if is_closed_status(page):
             return CLOSED
@@ -615,13 +645,12 @@ class Worker:
         if kind not in ("代码", "调研"):
             return "类型必须为代码或调研"
         try:
-            workspace.provider(workspace.project_path(project))
+            self.plan_workspace(page, project, history=history)
         except ValueError as e:
             return str(e)
         last = self.store.latest_status_run(page["id"])
         if value(page, "最近运行 ID") and (not last or last["id"] != value(page, "最近运行 ID")):
             return "最近运行 ID 不属于本机已结束运行；先对账，不能自动重跑"
-        history = self.store.history(page["id"])
         if not trigger_agent and history and agent != history[0]["agent"]:
             return "此 issue 的主 Agent 是 " + history[0]["agent"] + "；请在评论中 @ 其他 Agent"
         return ""
@@ -1272,17 +1301,9 @@ class Worker:
             return decline(image_error)
         history = self.store.history(page["id"])
         try:
-            planned = workspace.plan(self.config.projects[snapshot["project"]], self.config.state_dir, page["id"])
+            planned = self.plan_workspace(page, self.config.projects[snapshot["project"]], history=history)
         except ValueError as error:
             return decline(str(error))
-        bound = next((r for r in reversed(history) if r.get("workspace_ready")), None)
-        if bound:
-            if bound["snapshot"]["project"] != snapshot["project"] or not workspace.same_workspace(bound, planned):
-                return decline("本卡已绑定 worktree，项目目录或工作区模式已变化；请恢复原配置或另建任务卡")
-            planned.update(workspace_ready=True, workspace_base=bound["workspace_base"])
-        elif planned.get("workspace_branch") and any(
-                not r.get("workspace_branch") and not no_session_created(r) for r in history):
-            return decline("本卡已有直接目录运行记录；请恢复直接目录模式续办，或新建卡片启用 worktree")
         owner = history[0]["agent"] if history else (agent or snapshot["agent"])
         primary = not trigger or agent == owner
         if automatic:
@@ -1326,6 +1347,10 @@ class Worker:
             if current_project.get("last_edited_time") != project.get("notion_last_edited_time"):
                 log.info("项目配置正在编辑，本轮跳过 %s", snapshot["project"])
                 return None
+            if "properties" in current_project:
+                if project_worktree_provider(current_project["properties"]) != project.get("workspace_provider"):
+                    log.info("项目配置正在编辑，本轮跳过 %s", snapshot["project"])
+                    return None
             project["instructions"] = instructions
         if len((guide + project.get("instructions", "")).encode("utf-8")) > 64000:
             return decline("使用说明与项目指令合计超过 64000 字节")
