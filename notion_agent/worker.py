@@ -16,6 +16,12 @@ from pathlib import Path
 from . import agy, workspace
 from .config import AGENT_NAMES, load
 from .delivery import Delivery
+from .errors import (
+    can_safely_auto_retry,
+    classify_run_failure,
+    format_failure_markdown,
+    format_failure_reply_notice,
+)
 from .images import ImageCache, ImageError, image_capability_error, image_label
 from .lifecycle import (
     CLOSED,
@@ -40,6 +46,7 @@ from .progress import (
     elapsed_seconds,
     format_claim_retry_summary,
     format_claim_summary,
+    format_execution_retry_summary,
     format_running_progress_summary,
     parse_iso,
 )
@@ -57,6 +64,9 @@ from .store import run_triggers, updates_issue_status
 log = logging.getLogger(__name__)
 COMMENT_READ_BATCH_SIZE = 6
 TRANSIENT_BACKOFF_CAP_SECONDS = 60
+EXECUTION_RETRY_DELAYS = (5, 15)
+RETRY_VERIFY_DELAYS = (5, 15)
+RETRY_VERIFY_UNKNOWN = "__retry_verify_unknown__"
 
 
 def scan_retry_delay(poll_seconds, failures, error):
@@ -146,6 +156,24 @@ def comment_during_run(comment, run, since):
     return not ended or created <= datetime.fromisoformat(ended)
 
 
+def locked_sessions(history, agent):
+    """Return session IDs explicitly confirmed as permanently locked for this agent."""
+    locked = set()
+    for run in history:
+        if run.get("agent") != agent:
+            continue
+        failure = run.get("failure") or {}
+        if run.get("session_locked") or failure.get("session_locked"):
+            for sid in (run.get("locked_session_id"), run.get("session_id"), run.get("resume_session_id")):
+                if sid:
+                    locked.add(sid)
+    return locked
+
+
+def is_session_locked(history, agent, session_id):
+    return bool(session_id) and session_id in locked_sessions(history, agent)
+
+
 def steer_resume_source(history, run_id, agent):
     for index, run in enumerate(history):
         if run["id"] != run_id or run["agent"] != agent:
@@ -154,7 +182,8 @@ def steer_resume_source(history, run_id, agent):
         if no_session_created(run):
             source = next((prior for prior in reversed(history[:index]) if prior["agent"] == agent
                            and not no_session_created(prior)), None)
-        if (source and (source.get("session_id") or source.get("resume_session_id"))
+        session_id = (source.get("session_id") or source.get("resume_session_id")) if source else None
+        if (source and session_id and not is_session_locked(history, agent, session_id)
                 and source["snapshot"]["project"] == run["snapshot"]["project"]
                 and Path(source.get("workspace") or source["project_settings"]["path"]).resolve()
                 == Path(run.get("workspace") or run["project_settings"]["path"]).resolve()):
@@ -289,86 +318,6 @@ def outcome(answer):
         except (ValueError, AttributeError):
             continue
     return {"task_outcome": "needs_attention", "tests": "未收到结构化验收声明", "limitations": "请人工核对输出"}
-
-
-def _read_local_stderr(run, *, max_bytes=32768):
-    run_dir = run.get("run_dir")
-    if not run_dir:
-        return ""
-    path = Path(run_dir) / "stderr.log"
-    if not path.is_file():
-        return ""
-    try:
-        with path.open("rb") as stream:
-            return stream.read(max_bytes).decode("utf-8", errors="replace")
-    except OSError:
-        return ""
-
-
-def diagnose_startup_failure(run):
-    """Return a strictly safe diagnostic string without forwarding raw stderr, exceptions, or protocol errors."""
-    raw_error = str(run.get("error") or "")
-    raw_protocol = str(run.get("protocol_error") or "")
-    exit_code = run.get("exit_code")
-    if step := run.get("prelaunch_failure"):
-        if problem := run.get("workspace_problem"):
-            return str(problem)
-        if "disable_memory_args" in raw_error and "未配置有效" in raw_error:
-            return "未配置有效的 disable_memory_args，请在 config.toml 中显式配置"
-        if "Codex App Server 不支持配置参数" in raw_error:
-            return "Codex 实时模式包含不支持的配置参数，请检查 config.toml 的 args 与 disable_memory_args"
-        if "Codex 参数" in raw_error and "缺少值" in raw_error:
-            return "Codex 配置参数缺少值，请检查 config.toml 的 args 与 disable_memory_args"
-        if "agy 暂不支持按任务禁用记忆" in raw_error:
-            return "agy 暂不支持按任务禁用记忆"
-        if "服务曾中断，未自动重跑" in raw_error:
-            return "服务曾中断，未自动重跑"
-        if "服务停止，任务中断" in raw_error:
-            return "服务停止，任务中断；请检查保留的工作区和日志"
-        if "派单条件变化" in raw_error:
-            return "启动前派单条件已变化，未启动 Agent"
-        return f"{step}失败，原始错误已保留在本机日志"
-
-    stderr_text = _read_local_stderr(run)
-    combined = "\n".join(part for part in (stderr_text, raw_protocol, raw_error) if part)
-    lowered = combined.lower()
-
-    if "invalid transport" in lowered:
-        match = re.search(r"in\s+`mcp_servers\.([A-Za-z0-9_-]{1,64})`", combined)
-        if match:
-            return f"MCP 配置无效（invalid transport：mcp_servers.{match.group(1)}），请检查本机 config.toml 的 disable_memory_args 或 CLI 配置"
-        return "MCP 配置无效（invalid transport），请检查本机 config.toml 的 disable_memory_args 或 CLI 配置"
-    if any(token in lowered for token in ("unrecognized option", "unexpected argument", "unknown option", "unknown flag")):
-        return "CLI 启动参数不被当前版本识别，请检查本机 config.toml 的 args 与 disable_memory_args"
-    if any(token in lowered for token in ("error loading config", "failed to load bootstrap configuration", "config.toml", "strict-config")):
-        return "CLI 配置文件读取或解析失败，请在本机检查 CLI 配置与权限"
-    if "原会话正在被其他进程占用" in combined or "already has an active writer" in lowered:
-        return "原会话正在被其他进程占用，请关闭占用该会话的窗口后重试"
-    if any(token in lowered for token in ("not logged in", "login required", "unauthorized", "authentication failed",
-                                          "invalid api key", "missing api key", "invalid_api_key")):
-        return "CLI 登录态或鉴权失败，请在本机重新登录或检查凭据配置"
-    if any(token in lowered for token in ("permission denied", "no such file or directory", "operation not permitted")):
-        return "CLI 可执行文件或本地路径访问受限，请在本机检查路径与权限"
-    if "执行超时，进程组已停止" in combined:
-        return "执行超时，进程组已停止"
-    if "服务停止，进程组已停止" in combined or "服务曾中断，未自动重跑" in combined:
-        return "服务中断，进程组已停止；请检查保留的工作区和本机日志"
-    if "Agent 流在确认轮次结束前关闭" in combined:
-        if exit_code not in (None, 0):
-            return f"Agent 进程在完成启动握手前退出（退出码 {exit_code}），原始错误已保留在本机日志"
-        return "Agent 进程在完成启动握手前退出，原始错误已保留在本机日志"
-    if exit_code not in (None, 0):
-        return f"Agent 启动异常退出（退出码 {exit_code}），原始错误已保留在本机日志"
-    return "Agent 启动失败，原始错误已保留在本机日志"
-
-
-def safe_startup_markdown(run, diagnostic):
-    lines = ["Agent 启动失败，未能完成本轮任务。", ""]
-    if run.get("exit_code") not in (None, 0):
-        lines.append(f"- 退出码：`{run['exit_code']}`")
-    lines.append(f"- 诊断：{diagnostic}")
-    lines.append("- 排查提示：原始 stderr、异常和事件日志仅保留在本机，请通过本机日志排查后重试。")
-    return "\n".join(lines)
 
 
 def readable_answer(answer):
@@ -714,8 +663,34 @@ class Worker:
         final_answer = run.get("final_answer", run.get("answer", ""))
         verdict = outcome(final_answer)
         run["verdict"] = verdict
-        run["target_status"] = ("待我验收" if run.get("exit_code") == 0 and run.get("protocol_success")
-            and not run.get("error") and verdict["task_outcome"] == "ready_for_review" else "需处理")
+        final_reply = readable_answer(final_answer)
+        readable_full = readable_answer(run.get("answer", "")) if "final_answer" in run else final_reply
+        failure = classify_run_failure(
+            run,
+            readable_reply=readable_full,
+            final_readable_reply=final_reply,
+        )
+        if failure is not None:
+            run["failure"] = failure.to_dict()
+            if failure.startup_failed:
+                run["startup_diagnostic"] = failure.message
+            else:
+                run.pop("startup_diagnostic", None)
+            if failure.session_locked:
+                run["session_locked"] = True
+                locked_sid = run.get("session_id") or run.get("resume_session_id")
+                if locked_sid:
+                    run["locked_session_id"] = locked_sid
+        else:
+            run.pop("failure", None)
+            run.pop("startup_diagnostic", None)
+        succeeded = (
+            failure is None
+            and run.get("exit_code") == 0
+            and run.get("protocol_success")
+            and not run.get("error")
+        )
+        run["target_status"] = "待我验收" if succeeded and verdict["task_outcome"] == "ready_for_review" else "需处理"
         run.setdefault("ended_at", now())
         report = (f"运行：{run['id']}\n机器：{run['machine']}\nAgent：{run['agent']}\n"
                   f"会话：{run.get('session_id', '未知')}\n工作目录：{run.get('workspace', '未创建')}\n"
@@ -726,35 +701,14 @@ class Worker:
                   + (run.get("answer") or "没有最终回答，请查看本机日志。"))
         run["chunks"] = [report[i:i + 54000] for i in range(0, len(report), 54000)]
         if run.get("delivery_format") in ("conversation", "page_timeline"):
-            final_reply = readable_answer(final_answer)
-            answer = readable_answer(run["answer"]) if "final_answer" in run else final_reply
-            succeeded = run.get("exit_code") == 0 and run.get("protocol_success") and not run.get("error")
-            startup_failed = (
-                not succeeded
-                and not run.get("session_id")
-                and (bool(run.get("prelaunch_failure")) or not answer)
-            )
-            startup_diagnostic = diagnose_startup_failure(run) if startup_failed else ""
-            if startup_diagnostic:
-                run["startup_diagnostic"] = startup_diagnostic
-            else:
-                run.pop("startup_diagnostic", None)
-            if step := run.get("prelaunch_failure"):
-                answer = f"Agent 尚未启动，失败环节为{step}。请核对并修正该环节，再新增评论用 @ 点名 Agent 重试。"
-                if problem := run.get("workspace_problem"):
-                    answer += "\n\n" + problem
-                elif startup_diagnostic:
-                    answer += f"\n诊断：{startup_diagnostic}"
-            elif not answer and not succeeded:
-                if startup_failed:
-                    answer = safe_startup_markdown(run, startup_diagnostic)
-                else:
-                    answer = "这次没能完成任务，需要你确认后再继续。原始日志保留在本机。"
-            elif not answer:
+            if failure is not None:
+                partial = "" if run.get("prelaunch_failure") else readable_full
+                answer = format_failure_markdown(run, failure, partial_answer=partial)
+            elif not readable_full:
                 answer = "这次没能完成任务，需要你确认后再继续。"
-            elif run.get("error") and run.get("answer"):
-                answer = "这次执行中断了，以下是已保存的回复，尚需核对：\n\n" + answer
-            if run.get("workspace_ready"):
+            else:
+                answer = readable_full
+            if run.get("workspace_ready") and failure is None:
                 answer += (f"\n\n工作区 `{run['workspace']}`，分支 `{run['workspace_branch']}`，"
                            f"起点提交 `{run['workspace_base']}`。")
             run["actions"] = delegation_request(run, final_reply) if succeeded else []
@@ -763,35 +717,18 @@ class Worker:
                 if automatic:
                     label = "自动" + automatic["kind"]
                     answer = label + " · " + run["agent"] + "\n\n" + answer
-                    if not succeeded and not run.get("prelaunch_failure"):
-                        reason = (startup_diagnostic if startup_failed else
-                                  run.get("error") or run.get("protocol_error")
-                                  or f'CLI 未确认成功（退出码 {run.get("exit_code")}）')
-                        answer += f"\n\n{label}失败：{reason}。可手动 @ Agent 继续。"
-                elif run["agent"] == "agy" and run.get("permission_denied"):
-                    answer = "agy 有工具操作因权限被拒绝或跳过，本次验收未通过。\n\n" + answer
                 run["reply_chunks"] = [answer[i:i + 18000] for i in range(0, len(answer), 18000)]
             else:
-                if automatic and not succeeded and not run.get("prelaunch_failure"):
-                    label = "自动" + automatic["kind"]
-                    reason = (startup_diagnostic if startup_failed else
-                              run.get("error") or run.get("protocol_error")
-                              or f'CLI 未确认成功（退出码 {run.get("exit_code")}）')
-                    answer += f"\n\n{label}失败：{reason}。可手动 @ Agent 继续。"
-                elif not automatic and run["agent"] == "agy" and run.get("permission_denied"):
-                    answer = "agy 有工具操作因权限被拒绝或跳过，本次验收未通过。\n\n" + answer
                 run["timeline_answer"] = answer
                 run["timeline_meta"] = f"{format_timeline_time(run['ended_at'])} · {timeline_stage_label(run, succeeded=succeeded)}"
-                if step := run.get("prelaunch_failure"):
-                    run["reply_notice"] = f"Agent 尚未启动（{step}），详情已写入正文「对话记录」。"
+                if failure is not None:
+                    run["reply_notice"] = format_failure_reply_notice(run, failure)
                 elif automatic:
                     label = "自动" + automatic["kind"]
                     run["reply_notice"] = (f"{label}已完成，回复已写入正文「对话记录」。" if succeeded
                                            else f"{label}未完成，详情已写入正文「对话记录」。")
                 elif run["target_status"] == "待我验收":
                     run["reply_notice"] = "已将回复写入正文「对话记录」。"
-                elif startup_failed:
-                    run["reply_notice"] = "Agent 启动失败，诊断信息已写入正文「对话记录」。"
                 else:
                     run["reply_notice"] = "已将结果写入正文「对话记录」，需要你确认后再继续。"
         run.update(phase="delivering", sent_chunks=run.get("sent_chunks", {}))
@@ -1114,12 +1051,16 @@ class Worker:
             previous = self.store.get(automatic["origin"])
             if not previous or not previous.get("session_id") or previous["page_id"] != page["id"] or previous["agent"] != agent:
                 raise ValueError("发起方原会话缺失")
+            if is_session_locked(history, agent, previous.get("session_id")):
+                raise ValueError("发起方原会话已永久锁定，无法继续；请另建任务卡重新开始")
         if previous and (previous["snapshot"]["project"] != snapshot["project"]
                          or not workspace.same_workspace(previous, planned)):
             raise ValueError("评论续办的项目或目录已变化；请先人工核对原会话")
         previous_session = (previous.get("session_id") or previous.get("resume_session_id")) if previous else None
         if previous and not previous_session:
             raise ValueError("原 Agent 会话 ID 缺失，不能保证继续同一会话；请人工核对")
+        if previous and is_session_locked(history, agent, previous_session):
+            raise ValueError(f"{agent} 原会话已永久锁定，无法继续；请另建任务卡重新开始")
         guide = ""
         if self.config.agent_guide_page_id:
             try:
@@ -1270,6 +1211,8 @@ class Worker:
 
     def launch_failure(self, run):
         page = self.notion.page(run["page_id"])
+        if page.get("archived") or page.get("in_trash"):
+            return "卡片已归档或移入回收站"
         if self.lifecycle.observe_page(page):
             return CLOSED
         if (value(page, "最近运行 ID") != run["id"] or value(page, "状态") != "执行中"
@@ -1298,6 +1241,55 @@ class Worker:
         finally:
             run.pop("workspace_preparing", None)
             self.store.put(run)
+
+    def _archive_attempt_logs(self, run_dir: Path, attempt: int):
+        for name, suffix in (("events.jsonl", ".jsonl"), ("stderr.log", ".log"), ("last-message.txt", ".txt")):
+            src = run_dir / name
+            if src.is_file():
+                stem = name[:-len(suffix)]
+                dst = run_dir / f"{stem}.attempt-{attempt}{suffix}"
+                try:
+                    src.replace(dst)
+                except OSError:
+                    pass
+
+    def _sync_execution_retry_summary(self, run, failure, attempt: int, max_attempts: int, delay: float):
+        if not updates_issue_status(run) or self.lifecycle.should_skip_progress(run):
+            return
+        summary = format_execution_retry_summary(run, failure, attempt, max_attempts, delay)
+        if not summary:
+            return
+        try:
+            page = self.notion.page(run["page_id"])
+            if page.get("archived") or page.get("in_trash"):
+                return
+            if self.lifecycle.observe_page(page):
+                return
+            if (value(page, "最近运行 ID") != run["id"]
+                    or value(page, "状态") != "执行中"
+                    or not self.route_matches(page, run)):
+                return
+            if value(page, "运行摘要") != summary:
+                self.notion.update(run["page_id"], summary=summary)
+        except NotionError as error:
+            log.warning("自动重试摘要回写失败，继续执行重试：%s", error)
+
+    async def _verify_retry_allowed(self, run):
+        """Re-check Notion before an automatic retry; pause on unknown status and never proceed unverified."""
+        rechecks = iter(RETRY_VERIFY_DELAYS)
+        while True:
+            if self.lifecycle.is_stop_requested(run["id"]) or self.lifecycle.is_closed(run["page_id"]):
+                return CLOSED
+            try:
+                return self.launch_failure(run)
+            except NotionError as error:
+                try:
+                    wait = next(rechecks)
+                except StopIteration:
+                    log.warning("自动重试前仍无法核实卡片状态，已暂停重试：%s", error)
+                    return RETRY_VERIFY_UNKNOWN
+                log.warning("自动重试前无法核实卡片状态，暂停 %s 秒后重新核实：%s", wait, error)
+                await asyncio.sleep(wait)
 
     async def run_claimed(self, run, config):
         run_dir = Path(run["run_dir"])
@@ -1331,11 +1323,118 @@ class Worker:
             agy_enabled = bool(agy_settings and agy_settings.get("enabled", True))
             (run_dir / "prompt.txt").write_text(prompt_for(run, agy_enabled=agy_enabled))
             self.store.put(run)
-            prelaunch_step = "准备启动 Agent CLI"
-            if self.runner is execute and run.get("live_steer"):
-                await execute(config, run, self.store, register_turn=lambda turn: self.turns.__setitem__(run["id"], turn))
-            else:
-                await self.runner(config, run, self.store)
+
+            original_resume = run.get("resume_session_id")
+            max_retries = len(EXECUTION_RETRY_DELAYS)
+            attempt = 0
+            while True:
+                prelaunch_step = "准备启动 Agent CLI"
+                try:
+                    if self.runner is execute and run.get("live_steer"):
+                        await execute(config, run, self.store, register_turn=lambda turn: self.turns.__setitem__(run["id"], turn))
+                    else:
+                        await self.runner(config, run, self.store)
+                except asyncio.CancelledError:
+                    if self.lifecycle.is_stop_requested(run["id"]) or self.lifecycle.is_closed(run["page_id"]):
+                        self.lifecycle.finalize_live_stop(run, prelaunch_step=prelaunch_step)
+                        return
+                    self.seal(run, "服务停止，任务中断；请检查保留的工作区和日志",
+                              prelaunch_failure=prelaunch_step if run["phase"] == "claimed" else None)
+                    raise
+                except Exception as error:
+                    if self.lifecycle.is_stop_requested(run["id"]) or self.lifecycle.is_closed(run["page_id"]):
+                        self.lifecycle.finalize_live_stop(run, prelaunch_step=prelaunch_step)
+                        return
+                    run["error"] = f"{type(error).__name__}: {error}"
+                    if run["phase"] == "claimed":
+                        run["prelaunch_failure"] = prelaunch_step
+                else:
+                    if self.lifecycle.is_stop_requested(run["id"]) or self.lifecycle.is_closed(run["page_id"]):
+                        self.lifecycle.finalize_live_stop(run, prelaunch_step=prelaunch_step)
+                        return
+
+                final_answer = run.get("final_answer", run.get("answer", ""))
+                final_reply = readable_answer(final_answer)
+                readable_full = readable_answer(run.get("answer", "")) if "final_answer" in run else final_reply
+                candidate_failure = classify_run_failure(
+                    run,
+                    readable_reply=readable_full,
+                    final_readable_reply=final_reply,
+                )
+                if candidate_failure is None:
+                    break
+
+                has_live_steers = any(
+                    item["run_id"] == run["id"] and item["status"] in ("sending", "steered", "continued", "uncertain")
+                    for item in self.store.steers(run["page_id"])
+                )
+                safe_retry, skip_reason = can_safely_auto_retry(
+                    run,
+                    candidate_failure,
+                    has_live_steers=has_live_steers,
+                    has_partial_answer=bool(readable_full.strip()),
+                )
+                if safe_retry and attempt < max_retries:
+                    delay = EXECUTION_RETRY_DELAYS[attempt]
+                    next_attempt = attempt + 1
+                    self._sync_execution_retry_summary(run, candidate_failure, next_attempt, max_retries, delay)
+                    if self.lifecycle.is_stop_requested(run["id"]) or self.lifecycle.is_closed(run["page_id"]):
+                        self.lifecycle.finalize_live_stop(run, prelaunch_step=prelaunch_step)
+                        return
+                    log.warning(
+                        "运行 %s 遇到可安全重放的 %s，将在 %s 秒后核实卡片状态并执行第 %s/%s 次自动重试",
+                        run["id"], candidate_failure.code, delay, next_attempt, max_retries,
+                    )
+                    try:
+                        await asyncio.sleep(delay)
+                        failure_check = await self._verify_retry_allowed(run)
+                    except asyncio.CancelledError:
+                        if self.lifecycle.is_stop_requested(run["id"]) or self.lifecycle.is_closed(run["page_id"]):
+                            self.lifecycle.finalize_live_stop(run, prelaunch_step="等待自动重试")
+                            return
+                        self.seal(run, "服务停止，任务中断；请检查保留的工作区和日志", prelaunch_failure="等待自动重试")
+                        raise
+                    if failure_check == CLOSED:
+                        self.lifecycle.finalize_live_stop(run, prelaunch_step="等待自动重试")
+                        return
+                    if failure_check == RETRY_VERIFY_UNKNOWN:
+                        run["execution_retry_skipped_reason"] = "重试前无法核实卡片状态，已暂停自动重试"
+                        break
+                    if failure_check:
+                        self.seal(run, "自动重试前派单条件变化，未重启 Agent", prelaunch_failure=failure_check)
+                        if not self.lifecycle.is_stop_requested(run["id"]):
+                            self.try_deliver(run)
+                        return
+                    attempt = next_attempt
+                    run["execution_retry_attempts"] = attempt
+                    run.setdefault("execution_retry_history", []).append({
+                        "attempt": attempt,
+                        "code": candidate_failure.code,
+                        "delay_seconds": delay,
+                        "at": now(),
+                    })
+                    self._archive_attempt_logs(run_dir, attempt)
+                    self.turns.pop(run["id"], None)
+                    self.progress_streams.pop(run["id"], None)
+                    for key in (
+                        "error", "protocol_error", "protocol_success", "exit_code",
+                        "answer", "final_answer", "permission_denied", "side_effects_observed",
+                        "progress_seen", "error_events", "malformed_events", "replay_safe",
+                        "failure", "startup_diagnostic", "pid", "process_stamp",
+                    ):
+                        run.pop(key, None)
+                    run.pop("session_id", None)
+                    if original_resume is not None:
+                        run["resume_session_id"] = original_resume
+                    run["phase"] = "claimed"
+                    self.store.put(run)
+                    continue
+
+                if safe_retry and attempt >= max_retries and attempt > 0:
+                    run["execution_retry_exhausted"] = True
+                elif skip_reason:
+                    run["execution_retry_skipped_reason"] = skip_reason
+                break
         except asyncio.CancelledError:
             if self.lifecycle.is_stop_requested(run["id"]) or self.lifecycle.is_closed(run["page_id"]):
                 self.lifecycle.finalize_live_stop(run, prelaunch_step=prelaunch_step)
@@ -1611,17 +1710,29 @@ class Worker:
     async def steer_notice(self, item, *, page_cache=None):
         if self.lifecycle.should_skip_steer_notice(item, page_cache=page_cache):
             return
+        locked_unavailable = False
         if item["status"] == "followup":
             history = self.store.history(item["page_id"])
             if not steer_resume_source(history, item["run_id"], item["agent"]):
                 prior = next((run for run in history if run["id"] == item["run_id"]), None)
                 if prior and not prior.get("ended_at"):
                     return
+                if prior:
+                    sid = prior.get("locked_session_id") or prior.get("session_id") or prior.get("resume_session_id")
+                    locked_unavailable = bool(
+                        prior.get("session_locked")
+                        or (prior.get("failure") or {}).get("session_locked")
+                        or is_session_locked(history, item["agent"], sid)
+                    )
                 self.store.steer_status(item, "unavailable")
         messages = {"steered": "补充已送入当前轮。", "followup": "当前轮未接收补充，将沿原会话续聊。",
                     "claimed": "当前轮未接收补充，已交给原会话的续聊任务。",
                     "continued": "补充已由原会话的后续输入处理；调度器不会再投递。",
-                    "unavailable": "当前轮未接收补充，也没有可确认的原会话可续聊；这条补充不会自动重试。请核对后另发新指令。",
+                    "unavailable": (
+                        "当前轮未接收补充，原会话已永久锁定，无法继续；请另建任务卡重新发起。"
+                        if locked_unavailable else
+                        "当前轮未接收补充，也没有可确认的原会话可续聊；这条补充不会自动重试。请核对后另发新指令。"
+                    ),
                     "uncertain": "无法确认补充是否已送达；为避免重复执行，不会自动重投，请核对该轮结果。"}
         if item["status"] not in messages:
             return
@@ -1894,7 +2005,12 @@ class Worker:
                 return
         key = "comment-problem:" + page["id"] + ":" + comment["id"] + ":" + agent + ":" + reason
         operation = self.store.metadata(key) or {}
-        self.notion.post_comment(page["id"], f"{agent} 暂未接单：{reason}。修正后会自动重试。", operation,
+        notice = (
+            f"{agent} 暂未接单：{reason}。"
+            if "永久锁定" in reason
+            else f"{agent} 暂未接单：{reason}。修正后会自动重试。"
+        )
+        self.notion.post_comment(page["id"], notice, operation,
                                  lambda: self.store.save_metadata(key, operation), comment.get("discussion_id"),
                                  display_name="调度程序")
 

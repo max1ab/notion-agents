@@ -4,6 +4,8 @@ from datetime import datetime
 import json
 import math
 
+from .errors import RunFailure, format_failure_summary
+
 
 PROGRESS_MESSAGE = "notion_progress"
 MAX_REPORT_SIZE = 4096
@@ -98,6 +100,13 @@ def format_delivery_retry_summary(run, current_time):
     return " · ".join(parts)
 
 
+def format_execution_retry_summary(run, failure: RunFailure, attempt: int, max_attempts: int, delay_seconds: float):
+    agent = run.get("agent") or failure.source or "Agent"
+    base = f"{agent} 自动重试中 [{failure.code}]（第 {attempt}/{max_attempts} 次）"
+    facts = [fact for fact in (claim_wait_fact(run), run.get("workspace_branch")) if fact]
+    return " · ".join([base, *facts]) if facts else base + "。"
+
+
 def startup_error_summary(run, *, max_chars=200):
     if run.get("target_status") != "需处理" or run.get("session_id"):
         return ""
@@ -107,9 +116,20 @@ def startup_error_summary(run, *, max_chars=200):
     return ""
 
 
+def failure_error_summary(run, *, max_chars=200):
+    if run.get("target_status") != "需处理":
+        return ""
+    raw_failure = run.get("failure")
+    if isinstance(raw_failure, dict):
+        return format_failure_summary(run, RunFailure.from_dict(raw_failure), max_chars=max_chars)
+    return ""
+
+
 def format_final_summary(run, delivered_at=None):
     if run.get("target_status") == "待我验收":
         base = "已完成，等你验收"
+    elif failure_summary := failure_error_summary(run):
+        base = failure_summary
     elif startup_error := startup_error_summary(run):
         base = f"启动失败：{startup_error}"
     else:
@@ -117,6 +137,9 @@ def format_final_summary(run, delivered_at=None):
     facts = []
     if fact := claim_wait_fact(run):
         facts.append(fact)
+    exec_retries = int(run.get("execution_retry_attempts") or 0)
+    if exec_retries > 0:
+        facts.append(f"已自动重试 {exec_retries} 次")
     attempts = run.get("delivery_attempts", 0) or 0
     if attempts > 0:
         wait_seconds = run.get("delivery_wait_seconds")

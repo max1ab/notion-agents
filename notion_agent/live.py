@@ -377,6 +377,13 @@ class LiveTurn:
         answer = "".join(self.answer)
         success = result.get("stopReason") == "end_turn" and not error and bool(answer.strip())
         self.resolve_handoffs(("continued" if native_followup else "steered") if success else "uncertain")
-        self.log({"event": "result", "result": {"conversation_id": self.session, "response": answer,
-                  "status": "SUCCESS" if success else "FAILED", "denied_actions": self.denied,
-                  "error": (error or {}).get("message") or (None if success else "ACP 未返回有效的最终回答")}})
+        result_payload = {
+            "conversation_id": self.session,
+            "response": answer,
+            "status": "SUCCESS" if success else "FAILED",
+            "denied_actions": self.denied,
+            "error": (error or {}).get("message") or (None if success else "ACP 未返回有效的最终回答"),
+        }
+        if isinstance(error, dict):
+            result_payload["error_detail"] = error
+        self.log({"event": "result", "result": result_payload})

@@ -4,13 +4,17 @@ import asyncio
 import errno
 import json
 import os
+import re
 import signal
 import subprocess
 from pathlib import Path
 
 from . import agy
+from .errors import has_progress_output
 from .images import ImageError, image_capability_error
 from .live import LiveTurn
+
+_BENIGN_STEER_ERROR_RE = re.compile(r"no active turn|expected (?:active )?turn|turn id mismatch", re.I)
 
 
 def process_stamp(pid):
@@ -159,38 +163,220 @@ def json_events(path):
                 yield event
 
 
+def _read_json_events(path):
+    events = []
+    malformed = 0
+    with path.open(encoding="utf-8", errors="replace") as stream:
+        for line in stream:
+            if not line.strip():
+                continue
+            try:
+                event = json.loads(line)
+            except ValueError:
+                malformed += 1
+                continue
+            if isinstance(event, dict):
+                events.append(event)
+            else:
+                malformed += 1
+    return events, malformed
+
+
 def parse_events(path, agent):
-    events = json_events(path)
+    events, malformed = _read_json_events(path)
     if agent == "agy":
-        return agy.parse_events(events, path.with_name("stderr.log"))
+        return agy.parse_events(events, path.with_name("stderr.log"), malformed_events=malformed)
     session = None
     final = ""
+    assistant_texts = []
     success = False
+    result_seen = False
+    clean_error_boundary = False
     problems = []
+    transient_problems = []
+    error_events = []
+    transient_error_events = []
     denied = False
+    side_effects = False
+    progress_seen = False
     for event in events:
         kind = event.get("type")
         if agent == "Codex":
+            method = event.get("method")
             if kind == "thread.started":
                 session = event.get("thread_id")
-            if kind == "item.completed":
-                item = event.get("item", {})
-                if item.get("type") == "agent_message":
-                    final = item.get("text", "")
+            if kind in ("item.started", "item.completed", "item.updated"):
+                item = event.get("item")
+                if not isinstance(item, dict):
+                    side_effects = True
+                else:
+                    item_type = item.get("type")
+                    if item_type == "agent_message" and kind == "item.completed":
+                        text = item.get("text", "")
+                        if isinstance(text, str):
+                            if has_progress_output(text):
+                                progress_seen = True
+                            final = text
+                    elif item_type not in ("agent_message", "agentMessage", "reasoning"):
+                        side_effects = True
+            elif isinstance(method, str) and method.startswith("item/"):
+                if method in ("item/started", "item/completed"):
+                    item = (event.get("params") or {}).get("item")
+                    item_type = item.get("type") if isinstance(item, dict) else None
+                    if item_type not in ("agent_message", "agentMessage", "reasoning"):
+                        side_effects = True
+                elif not method.startswith(("item/agentMessage/", "item/reasoning/")):
+                    side_effects = True
             if kind == "turn.completed":
                 success = True
             if kind in ("error", "turn.failed"):
-                problems.append(str(event.get("error", event.get("message", kind))))
+                clean_error_boundary = event.get("willRetry") is not True
+                err = event.get("error", event.get("message", kind))
+                entry = err if isinstance(err, dict) else {"type": kind, "message": str(err)}
+                if event.get("willRetry") is True:
+                    transient_problems.append(str(err))
+                    transient_error_events.append(entry)
+                else:
+                    problems.append(str(err))
+                    error_events.append(entry)
+            elif method == "error":
+                params = event.get("params") or {}
+                clean_error_boundary = params.get("willRetry") is not True
+                err = params.get("error") or params
+                entry = err if isinstance(err, dict) else {"method": "error", "message": str(err)}
+                if params.get("willRetry") is True:
+                    transient_problems.append(str(err))
+                    transient_error_events.append(entry)
+                else:
+                    problems.append(str(err))
+                    error_events.append(entry)
+            elif "id" in event and isinstance(event.get("error"), dict):
+                rpc_err = event["error"]
+                detail = str(rpc_err.get("message", ""))
+                if not _BENIGN_STEER_ERROR_RE.search(detail):
+                    clean_error_boundary = True
+                    error_events.append(rpc_err)
         else:
             session = event.get("session_id", session)
-            if kind == "result":
-                success = event.get("subtype") == "success" and not event.get("is_error", False)
-                final = event.get("result", "")
-                denied |= bool(event.get("permission_denials"))
-                if not success:
-                    problems.append(str(event.get("errors", event.get("subtype"))))
-    return {"session_id": session, "answer": final, "protocol_success": success and not problems and not denied,
-            "protocol_error": "; ".join(problems), "permission_denied": denied}
+            if kind == "assistant":
+                err_code = event.get("error")
+                message = event.get("message") or {}
+                if err_code:
+                    err_texts = [
+                        block["text"].strip()
+                        for block in (message.get("content") or ())
+                        if isinstance(block, dict) and block.get("type") == "text"
+                        and isinstance(block.get("text"), str) and block["text"].strip()
+                    ]
+                    entry = {"type": "assistant_error", "error": err_code}
+                    if err_texts:
+                        entry["message"] = " ".join(err_texts)
+                    error_events.append(entry)
+                elif event.get("parent_tool_use_id"):
+                    side_effects = True
+                else:
+                    for block in message.get("content") or ():
+                        if not isinstance(block, dict):
+                            side_effects = True
+                            continue
+                        block_type = block.get("type")
+                        if block_type == "text" and isinstance(block.get("text"), str):
+                            text = block["text"]
+                            if has_progress_output(text):
+                                progress_seen = True
+                            if text.strip():
+                                assistant_texts.append(text)
+                        elif block_type not in ("text", "thinking"):
+                            side_effects = True
+            elif kind == "user":
+                message = event.get("message") or {}
+                content = message.get("content")
+                if isinstance(content, list) and any(
+                    isinstance(block, dict) and block.get("type") == "tool_result" for block in content
+                ):
+                    side_effects = True
+            elif kind == "error":
+                clean_error_boundary = True
+                err = event.get("error", event.get("message", kind))
+                error_events.append(err if isinstance(err, dict) else {"type": "error", "message": str(err)})
+                problems.append(str(err))
+            elif kind == "rate_limit_event":
+                info = event.get("rate_limit_info") or {}
+                if isinstance(info, dict) and str(info.get("status", "")).lower() in ("rejected", "limited", "rate_limited"):
+                    error_events.append({"type": "rate_limit_event", **info})
+            elif kind == "result":
+                result_seen = True
+                is_error = bool(event.get("is_error", False))
+                subtype = event.get("subtype")
+                success = subtype == "success" and not is_error
+                num_turns = event.get("num_turns")
+                if isinstance(num_turns, int) and num_turns > 1:
+                    side_effects = True
+                result_text = event.get("result", "")
+                if not isinstance(result_text, str):
+                    result_text = ""
+                if has_progress_output(result_text):
+                    progress_seen = True
+                denials = event.get("permission_denials")
+                if denials:
+                    denied = True
+                    side_effects = True
+                    error_events.append({
+                        "type": "permission_denials",
+                        "count": len(denials) if isinstance(denials, list) else 1,
+                    })
+                if success:
+                    final = result_text
+                else:
+                    clean_error_boundary = True
+                    errors_field = event.get("errors")
+                    err_detail = {}
+                    if errors_field:
+                        err_detail["errors"] = errors_field
+                        problems.append(str(errors_field))
+                    elif result_text.strip():
+                        err_detail["message"] = result_text.strip()
+                        problems.append(result_text.strip())
+                    else:
+                        err_detail["subtype"] = subtype
+                        problems.append(str(subtype or "error_during_execution"))
+                    if event.get("error"):
+                        err_detail["error"] = event["error"]
+                    error_events.append(err_detail)
+                    if assistant_texts:
+                        final = "\n\n".join(assistant_texts)
+                    elif not is_error and result_text:
+                        final = result_text
+    if agent == "Codex":
+        if not success and transient_problems and not problems:
+            problems.extend(transient_problems)
+            error_events.extend(transient_error_events)
+    else:
+        if not result_seen and assistant_texts:
+            final = "\n\n".join(assistant_texts)
+    progress_seen |= has_progress_output(final)
+    protocol_success = success and not problems and not denied
+    replay_safe = (
+        not protocol_success
+        and clean_error_boundary
+        and not side_effects
+        and not denied
+        and not final.strip()
+        and not assistant_texts
+        and malformed == 0
+    )
+    return {
+        "session_id": session,
+        "answer": final,
+        "protocol_success": protocol_success,
+        "protocol_error": "; ".join(problems),
+        "permission_denied": denied,
+        "side_effects_observed": side_effects or denied,
+        "progress_seen": progress_seen,
+        "error_events": error_events,
+        "malformed_events": malformed,
+        "replay_safe": replay_safe,
+    }
 
 
 async def execute(config, run, store, *, register_turn=None):
@@ -209,6 +395,13 @@ async def execute(config, run, store, *, register_turn=None):
     resume = run.get("resume_session_id")
     argv = (live_command(agent, settings, run_dir, resume, disable_memory) if register_turn else
             command(agent, settings, run_dir, resume, disable_memory=disable_memory))
+    if agent == "Codex":
+        stale_last = run_dir / "last-message.txt"
+        if stale_last.exists():
+            try:
+                stale_last.unlink()
+            except OSError:
+                pass
     with (run_dir / "events.jsonl").open("w") as stdout, (run_dir / "stderr.log").open("w") as stderr:
         # Persist the uncertainty window before process creation. Recovery never starts it twice.
         run["phase"] = "spawning"
@@ -274,7 +467,8 @@ async def execute(config, run, store, *, register_turn=None):
             await stop()
             run["error"] = "服务停止，进程组已停止；请检查保留的工作区"
             raise
-        except Exception:
+        except Exception as error:
+            run["error"] = f"{type(error).__name__}: {error}"
             await stop()
             raise
         finally:
@@ -282,7 +476,12 @@ async def execute(config, run, store, *, register_turn=None):
             run.update(parse_events(run_dir / "events.jsonl", run["agent"]))
             last = run_dir / "last-message.txt"
             if run["agent"] == "Codex" and last.exists():
-                run["answer"] = last.read_text()
+                last_text = last.read_text()
+                if last_text.strip() or not run.get("answer"):
+                    run["answer"] = last_text
+            if run.get("error"):
+                # Timeout, service stop, or mid-stream EOF leaves execution state uncertain.
+                run["replay_safe"] = False
             stderr.flush()
             store.put(run)
     return run

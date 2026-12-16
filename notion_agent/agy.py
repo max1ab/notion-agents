@@ -3,6 +3,8 @@ from __future__ import annotations
 import json
 import subprocess
 
+from .errors import has_progress_output
+
 
 def cli_settings_json(settings):
     cli_settings = {
@@ -82,13 +84,17 @@ def stdin(prompt, instructions):
     return json.dumps({"event": "user", "message": {"content": prompt}}, ensure_ascii=False) + "\n"
 
 
-def parse_events(events, stderr_path):
+def parse_events(events, stderr_path, *, malformed_events=0):
     session = None
     answer = ""
+    partial_chunks = []
     result_seen = False
+    clean_error_boundary = False
     success = False
     denied = False
+    side_effects = False
     problems = []
+    error_events = []
     previous_answers = []
     for event in events:
         kind = event.get("event")
@@ -96,21 +102,37 @@ def parse_events(events, stderr_path):
             session = event.get("conversation_id") or None
         elif kind == "step_update":
             step = event.get("step_update", {})
-            if not isinstance(step, dict) or step.get("step_type") != "tool" or step.get("state") != "ERROR":
+            if not isinstance(step, dict):
+                side_effects = True
+                continue
+            step_type = step.get("step_type")
+            if step_type == "agent_response":
+                delta = step.get("text_delta")
+                if isinstance(delta, str) and delta:
+                    partial_chunks.append(delta)
+                continue
+            # Treat tool steps and any unknown/incomplete step_type as potentially side-effecting.
+            side_effects = True
+            if step_type != "tool" or step.get("state") != "ERROR":
                 continue
             tool_info = step.get("tool_info")
             error = tool_info.get("error") if isinstance(tool_info, dict) else None
             error = error or step.get("error")
             if not isinstance(error, dict):
                 continue
+            error_events.append(error)
             message = str(error.get("message", "")).casefold()
             # Configured deny rules can appear only in the tool event, even on SUCCESS.
             denied |= error.get("type") == "PERMISSION_DENIED" or message.startswith((
                 "permission check failed ", "permission denied", "user denied permission",
             ))
         elif kind == "error":
-            problems.append(str(event.get("error") or "agy 执行失败"))
+            clean_error_boundary = True
+            err = event.get("error")
+            error_events.append(err if isinstance(err, dict) else {"message": str(err or "agy 执行失败")})
+            problems.append(str(err or "agy 执行失败"))
         elif kind == "previous_turn_answer":
+            side_effects = True
             response = event.get("response")
             if isinstance(response, str) and response.strip():
                 previous_answers.append(response.strip())
@@ -122,6 +144,7 @@ def parse_events(events, stderr_path):
             result_session = result.get("conversation_id")
             if session and result_session and result_session != session:
                 problems.append("agy 初始化和最终结果的会话 ID 不一致")
+                error_events.append({"message": "agy 初始化和最终结果的会话 ID 不一致"})
                 session = None
             else:
                 session = result_session or session
@@ -133,17 +156,65 @@ def parse_events(events, stderr_path):
             success = status == "SUCCESS" and not result.get("error") and bool(session)
             denied |= bool(result.get("denied_actions"))
             if not success:
+                if status in ("ERROR", "FAILED") or result.get("error") or result.get("error_detail"):
+                    clean_error_boundary = True
+                detail = result.get("error_detail")
+                if isinstance(detail, dict):
+                    error_events.append(detail)
+                elif result.get("error"):
+                    error_events.append({"status": status, "error": result.get("error")})
+                else:
+                    error_events.append({"status": status or "missing_status"})
                 problems.append(str(result.get("error") or f"agy 未确认成功（{status or '缺少状态或会话 ID'}）"))
+        elif event.get("method") == "session/update":
+            update = (event.get("params") or {}).get("update")
+            if not isinstance(update, dict):
+                side_effects = True
+                continue
+            update_kind = update.get("sessionUpdate")
+            if update_kind == "agent_message_chunk":
+                chunk = (update.get("content") or {}).get("text")
+                if isinstance(chunk, str) and chunk:
+                    partial_chunks.append(chunk)
+            elif update_kind not in ("agent_thought_chunk", "plan", "current_mode_update"):
+                side_effects = True
+        elif "id" in event and isinstance(event.get("error"), dict):
+            clean_error_boundary = True
+            error_events.append(event["error"])
     if stderr_path.is_file():
         with stderr_path.open(encoding="utf-8", errors="replace") as stream:
             denied |= any(line.startswith("jetski: ") and "headless mode cannot prompt for" in line
                           and "auto-denied" in line for line in stream)
+    partial_text = "".join(partial_chunks)
+    if not answer and partial_text and not previous_answers:
+        answer = partial_text
+    progress_seen = has_progress_output(answer) or has_progress_output(partial_text)
     if not result_seen:
         problems.append("agy 未返回有效的最终结果")
     if denied:
         problems.append("agy 有工具操作因权限被拒绝或跳过")
-    parsed = {"session_id": session, "answer": answer, "protocol_success": success and not problems,
-              "protocol_error": "；".join(problems), "permission_denied": denied}
+    protocol_success = success and not problems
+    replay_safe = (
+        not protocol_success
+        and clean_error_boundary
+        and not side_effects
+        and not denied
+        and not answer.strip()
+        and not partial_text.strip()
+        and malformed_events == 0
+    )
+    parsed = {
+        "session_id": session,
+        "answer": answer,
+        "protocol_success": protocol_success,
+        "protocol_error": "；".join(problems),
+        "permission_denied": denied,
+        "side_effects_observed": side_effects or denied,
+        "progress_seen": progress_seen,
+        "error_events": error_events,
+        "malformed_events": malformed_events,
+        "replay_safe": replay_safe,
+    }
     if previous_answers:
         parsed["final_answer"] = answer
         parsed["answer"] = "\n\n---\n\n".join([*previous_answers, answer.strip() or "后续补充尚待处理。"])
