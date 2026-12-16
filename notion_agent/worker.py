@@ -33,9 +33,8 @@ from .store import run_triggers, updates_issue_status
 
 log = logging.getLogger(__name__)
 COMMENT_READ_BATCH_SIZE = 6
-COLD_COMPLETED_AGE_SECONDS = 24 * 3600
-COLD_COMMENT_SCAN_SECONDS = 300
 TRANSIENT_BACKOFF_CAP_SECONDS = 60
+CLOSED_STATUSES = frozenset({"完成", "放弃"})
 
 
 def scan_retry_delay(poll_seconds, failures, error):
@@ -55,8 +54,25 @@ def scan_retry_delay(poll_seconds, failures, error):
 # A sealed run waiting for reconciliation blocks only its own issue, silently.
 WAITING = "存在未结束的本地运行，等待对账"
 MANUAL = "未指定自动执行的 Agent"
+CLOSED = "任务已关闭（完成或放弃）"
 AGENT_ALIASES = {"codex": "Codex", "claude": "Claude Code", "claude code": "Claude Code", "agy": "agy"}
 AGENT_ALIAS_PATTERN = r"codex|claude(?:[ \t]+code)?|agy"
+
+
+def is_closed_status(page):
+    return value(page, "状态") in CLOSED_STATUSES
+
+
+def compute_reopen_cutoff(state, page, current_time):
+    closed_seen = parse_iso(state.get("closed_seen_at")) or current_time
+    reopen_edited = parse_iso(page.get("last_edited_time"))
+    if reopen_edited is not None:
+        if reopen_edited >= closed_seen:
+            return reopen_edited
+        if (reopen_edited.second == 0 and reopen_edited.microsecond == 0
+                and reopen_edited >= closed_seen.replace(second=0, microsecond=0)):
+            return reopen_edited
+    return closed_seen
 
 
 def now():
@@ -308,7 +324,6 @@ class Worker:
         self.image_cache = ImageCache(config.state_dir / "image-cache", store)
         self._in_flight_images = {}
         self._agy_image_cap_cache = {}
-        self._last_cold_comment_scan = None
 
     def read_body_and_images(self, page_id, *, start_index=1, source="body"):
         reader = getattr(self.notion, "body_with_images", None)
@@ -468,6 +483,8 @@ class Worker:
         # Checked first: a human edit to a waiting issue must never be rejected back to draft.
         if any(r["phase"] != "complete" for r in self.store.history(page["id"])):
             return WAITING
+        if is_closed_status(page):
+            return CLOSED
         c = self.config
         relation = page.get("properties", {}).get("项目", {}).get("type") == "relation"
         if (not trigger_agent and value(page, "状态") != "待办") or (not relation and value(page, "执行机器") != c.machine_id):
@@ -707,7 +724,7 @@ class Worker:
                     return
             elif value(current, "执行机器") != self.config.machine_id:
                 return
-            if value(current, "状态") == "执行中":
+            if value(current, "状态") == "执行中" or is_closed_status(current):
                 return
             latest_local = self.store.latest_status_run(page_id)
             remote_id = value(current, "最近运行 ID")
@@ -1041,6 +1058,17 @@ class Worker:
         # Re-read full input immediately before local claim, no shell interpolation.
         self.refresh_projects()
         raw_page = self.notion.page(page["id"])
+        if raw_page.get("archived") or raw_page.get("in_trash"):
+            return None
+        if is_closed_status(raw_page):
+            self.record_closed_card(raw_page)
+            return None
+        self.sync_reopened_card(raw_page)
+        if trigger and not automatic:
+            reopen_cutoff = self.page_reopen_cutoff(raw_page["id"])
+            trigger_created = parse_iso(trigger.get("created_time"))
+            if reopen_cutoff is not None and trigger_created is not None and trigger_created < reopen_cutoff:
+                return None
         page = self.effective_page(raw_page)
         if self.foreign_child_project(page):
             return
@@ -1050,12 +1078,12 @@ class Worker:
             if automatic:
                 raise ValueError(reason)
             if trigger:
-                self.comment_problem(page, trigger, agent, reason)
+                self.comment_problem(page, trigger, agent, reason, checked_page=True)
             else:
                 self.reject(page, reason)
             return reason
         reason = self.candidate(page, agent)
-        if reason in (WAITING, MANUAL):
+        if reason in (WAITING, MANUAL, CLOSED):
             return None
         if reason:
             return decline(reason)
@@ -1134,6 +1162,16 @@ class Worker:
         if len((guide + project.get("instructions", "")).encode("utf-8")) > 64000:
             return decline("使用说明与项目指令合计超过 64000 字节")
         check = self.effective_page(self.notion.page(page["id"]))
+        if check.get("archived") or check.get("in_trash"):
+            log.info("任务已归档或移入回收站，本轮跳过 %s", page["id"])
+            return None
+        if is_closed_status(check):
+            self.record_closed_card(check)
+            log.info("任务已关闭（%s），本轮跳过 %s", value(check, "状态"), page["id"])
+            return None
+        if not trigger and value(check, "状态") != "待办":
+            log.info("任务状态已变更（%s），本轮跳过 %s", value(check, "状态"), page["id"])
+            return None
         if fingerprint(task_snapshot(check, body)) != fingerprint(snapshot) or check.get("last_edited_time") != page.get("last_edited_time"):
             log.info("任务正在编辑，本轮跳过 %s", page["id"])
             return None
@@ -1152,6 +1190,17 @@ class Worker:
                     in_flight_hashes = [item["sha256"] for item in resolved_images]
                 except ValueError as error:
                     return decline(str(error))
+                latest = self.notion.page(page["id"])
+                if latest.get("archived") or latest.get("in_trash"):
+                    log.info("任务已归档或移入回收站，本轮跳过 %s", page["id"])
+                    return None
+                if is_closed_status(latest):
+                    self.record_closed_card(latest)
+                    log.info("任务已关闭（%s），本轮跳过 %s", value(latest, "状态"), page["id"])
+                    return None
+                if not trigger and value(latest, "状态") != "待办":
+                    log.info("任务状态已变更（%s），本轮跳过 %s", value(latest, "状态"), page["id"])
+                    return None
             if resolved_images:
                 keep_keys = ("index", "block_id", "last_edited_time", "caption", "sha256", "media_type")
                 body_meta = [{k: item[k] for k in keep_keys} for item in resolved_images if item["source"] == "body"]
@@ -1349,37 +1398,25 @@ class Worker:
             self.flush_progress()
             await asyncio.sleep(self.config.poll_seconds)
 
-    def is_cold_completed_card(self, page, current_time):
-        if value(page, "状态") != "完成":
-            return False
-        page_id = page["id"]
-        if any(run["page_id"] == page_id for run, _ in self.jobs.values()):
-            return False
-        if self.store.get_network_retry("card", page_id) is not None:
-            return False
-        history = self.store.history(page_id)
-        if any(run["phase"] != "complete" for run in history):
-            return False
-        if any(item["status"] == "followup" for item in self.store.steers(page_id)):
-            return False
-        for source in history:
-            if source.get("resolution"):
-                continue
-            for action in source.get("actions", ()):
-                key = f'auto:{source["id"]}:{action["kind"]}'
-                if self.store.triggered(page_id, key, action["agent"]):
-                    continue
-                if "stopped" not in action:
-                    return False
-                notice = "stop-" + action["kind"]
-                if not source.get("comment_operations", {}).get(notice, {}).get("comment_id"):
-                    return False
-        edited_at = parse_iso(page.get("last_edited_time"))
-        if edited_at is None:
-            return False
-        return (current_time - edited_at).total_seconds() >= COLD_COMPLETED_AGE_SECONDS
+    def record_closed_card(self, page, current_time=None):
+        seen_at = (current_time or datetime.now(timezone.utc)).isoformat()
+        self.store.mark_card_closed(page["id"], seen_at, page.get("last_edited_time") or "")
+        self.store.clear_network_retry("card", page["id"])
 
-    async def scan(self, dry_run=False, *, background=False, include_cold_comments=True):
+    def sync_reopened_card(self, page, current_time=None):
+        state = self.store.card_comment_state(page["id"])
+        if not state or not state["is_closed"]:
+            return
+        cutoff = compute_reopen_cutoff(state, page, current_time or datetime.now(timezone.utc))
+        self.store.mark_card_reopened(page["id"], cutoff.isoformat())
+
+    def page_reopen_cutoff(self, page_id):
+        state = self.store.card_comment_state(page_id)
+        if not state or not state.get("comment_cutoff"):
+            return None
+        return parse_iso(state["comment_cutoff"])
+
+    async def scan(self, dry_run=False, *, background=False):
         if not dry_run:
             await self.scan_steers()
             self.recover()
@@ -1408,8 +1445,7 @@ class Worker:
             raise
         page_cache = {row["id"].replace("-", ""): row for row in rows}
         if not dry_run:
-            stop = await self.scan_comments(rows, background=background,
-                                            include_cold=include_cold_comments, page_cache=page_cache)
+            stop = await self.scan_comments(rows, background=background, page_cache=page_cache)
             self.clear_global_scan_failure()
             if stop:
                 return []
@@ -1456,7 +1492,7 @@ class Worker:
             if reason == WAITING:
                 log.info("任务 %s 等待本地运行对账，本轮跳过", page["id"])
                 continue
-            if reason == MANUAL:
+            if reason in (MANUAL, CLOSED):
                 continue
             claimed = len(self.store.history(page["id"]))
             try:
@@ -1592,15 +1628,19 @@ class Worker:
         else:
             self.notion.post_comment(*params, display_name="调度程序")
 
-    async def scan_comments(self, rows, *, background, include_cold=True, page_cache=None):
+    async def scan_comments(self, rows, *, background, page_cache=None):
         """Scan comments on the current queue snapshot. Return true to stop this scan."""
         since = datetime.fromisoformat(self.store.comments_since)
         current_time = datetime.now(timezone.utc)
-        pages = [
-            page for page in rows
-            if not (page.get("archived") or page.get("in_trash"))
-            and (include_cold or not self.is_cold_completed_card(page, current_time))
-        ]
+        pages = []
+        for page in rows:
+            if page.get("archived") or page.get("in_trash"):
+                continue
+            if is_closed_status(page):
+                self.record_closed_card(page, current_time)
+                continue
+            self.sync_reopened_card(page, current_time)
+            pages.append(page)
 
         async def read_comments(page):
             page = await asyncio.to_thread(self.effective_page, page, page_cache=page_cache)
@@ -1655,11 +1695,14 @@ class Worker:
                     task.cancel()
             if inflight:
                 await asyncio.gather(*inflight.values(), return_exceptions=True)
-        if include_cold:
-            self._last_cold_comment_scan = monotonic()
         return False
 
     async def scan_page_comments(self, page, comments, since, background):
+        if is_closed_status(page):
+            self.record_closed_card(page)
+            return False
+        reopen_cutoff = self.page_reopen_cutoff(page["id"])
+        effective_since = max(since, reopen_cutoff) if reopen_cutoff else since
         comments = list(comments)
         sent_ids = self.store.sent_comment_ids(page["id"])
         steers = {(item["comment"]["id"], item["agent"]): item for item in self.store.steers(page["id"])}
@@ -1680,6 +1723,8 @@ class Worker:
             if comment["id"] in sent_ids:
                 continue
             created = datetime.fromisoformat(comment["created_time"].replace("Z", "+00:00"))
+            if reopen_cutoff is not None and created < reopen_cutoff:
+                continue
             agents = mentioned_agents(text_of(comment.get("rich_text", [])))
             if not agents or self.notion.comment_author_is_bot(comment):
                 continue
@@ -1693,10 +1738,10 @@ class Worker:
                 if item and item["status"] != "followup":
                     continue
                 previous = None if item else next((run for run in reversed(history) if run["agent"] == agent
-                                                  and run.get("ended_at") and comment_during_run(comment, run, since)), None)
-                if not item and not previous and created < since:
+                                                  and run.get("ended_at") and comment_during_run(comment, run, effective_since)), None)
+                if not item and not previous and created < effective_since:
                     continue
-                if (reason := self.candidate(page, agent)) == WAITING:
+                if (reason := self.candidate(page, agent)) in (WAITING, CLOSED):
                     continue
                 pending.append({
                     "comment": comment,
@@ -1734,6 +1779,8 @@ class Worker:
                 continue
             if reason:
                 self.comment_problem(page, comment, agent, reason)
+                if self.store.is_card_closed(page["id"]):
+                    return False
                 index += 1
                 continue
             batch = [entry]
@@ -1773,20 +1820,28 @@ class Worker:
                         e_item["status"] = "claimed"
                         await self.steer_notice(e_item)
                 return True
+            if self.store.is_card_closed(page["id"]):
+                return False
             index += len(batch)
         if not any(not entry["reason"] for entry in pending):
             existing_retry = self.store.get_network_retry("card", page["id"])
             if existing_retry and existing_retry["data"].get("source") in ("comment_list", "comment_claim"):
                 self.store.clear_network_retry("card", page["id"])
-        return await self.scan_actions(page, background)
+        return await self.scan_actions(page, background, reopen_cutoff=reopen_cutoff)
 
-    async def scan_actions(self, page, background):
+    async def scan_actions(self, page, background, *, reopen_cutoff=None):
+        if is_closed_status(page):
+            return False
         history = self.store.history(page["id"])
         if any(r["phase"] != "complete" for r in history):
             return False
         for source in history:
             if source.get("resolution"):
                 continue
+            if reopen_cutoff is not None:
+                source_time = parse_iso(source.get("ended_at")) or parse_iso(source.get("started_at"))
+                if source_time is not None and source_time < reopen_cutoff:
+                    continue
             for action in source.get("actions", []):
                 kind, agent = action["kind"], action["agent"]
                 key = f'auto:{source["id"]}:{kind}'
@@ -1811,6 +1866,8 @@ class Worker:
                         action["stopped"] = str(error)
                         self.store.put(source)
                     else:
+                        if self.store.is_card_closed(page["id"]):
+                            return False
                         return self.store.triggered(page["id"], key, agent)
                 notice = "stop-" + kind
                 if not source.get("comment_operations", {}).get(notice, {}).get("comment_id"):
@@ -1818,7 +1875,14 @@ class Worker:
                                               source.get("discussion_id"))
         return False
 
-    def comment_problem(self, page, comment, agent, reason):
+    def comment_problem(self, page, comment, agent, reason, *, checked_page=False):
+        if not checked_page:
+            latest = self.notion.page(page["id"])
+            if latest.get("archived") or latest.get("in_trash"):
+                return
+            if is_closed_status(latest):
+                self.record_closed_card(latest)
+                return
         key = "comment-problem:" + page["id"] + ":" + comment["id"] + ":" + agent + ":" + reason
         operation = self.store.metadata(key) or {}
         self.notion.post_comment(page["id"], f"{agent} 暂未接单：{reason}。修正后会自动重试。", operation,
@@ -1836,10 +1900,7 @@ class Worker:
                     if refreshed.state_dir != self.config.state_dir or refreshed.machine_id != self.config.machine_id or refreshed.data_source_id != self.config.data_source_id:
                         raise ValueError("修改机器名、state_dir 或任务库后请重启服务")
                     self.config = refreshed
-                    mono = monotonic()
-                    include_cold = (self._last_cold_comment_scan is None
-                                    or mono - self._last_cold_comment_scan >= COLD_COMMENT_SCAN_SECONDS)
-                    await self.scan(background=True, include_cold_comments=include_cold)
+                    await self.scan(background=True)
                     log.info("扫描完成：本机项目 %s", ", ".join(p.get("name", k) for k, p in self.config.projects.items()) or "无")
                     failures = 0
                     delay = self.config.poll_seconds

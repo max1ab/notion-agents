@@ -25,7 +25,7 @@ from notion_agent.notion import (Notion, NotionError, NotionRequestRejected, Com
 from notion_agent.runners import command, execute, parse_events, child_environment
 from notion_agent.store import Store, instance_lock
 from notion_agent.worker import (Worker, outcome, readable_answer, mentioned_agents, prompt_for,
-                                 scan_retry_delay, COLD_COMMENT_SCAN_SECONDS)
+                                 scan_retry_delay)
 
 
 def page(machine="test-machine", agent="Codex", kind="调研"):
@@ -1712,12 +1712,27 @@ print(json.dumps({"type": "result", "subtype": "success", "session_id": "claude-
         self.assertTrue(self.store.all()[0]["primary"])
         self.assertEqual(value(self.notion.p, "状态"), "待我验收")
 
-    async def test_comments_work_in_every_status(self):
-        for index, status in enumerate(("草稿", "待办", "执行中", "待我验收", "完成", "需处理")):
+    async def test_comments_work_in_open_statuses_only(self):
+        for index, status in enumerate(("草稿", "待办", "执行中", "待我验收", "需处理")):
             self.notion.update("page-1", status=status)
             self.incoming("@codex 继续", f"human-{index}")
             await self.worker().scan()
-        self.assertEqual(self.calls, 6)
+        self.assertEqual(self.calls, 5)
+
+        scanned_ids = []
+        original_list = self.notion.list_comments
+        def counting_list(page_id):
+            scanned_ids.append(page_id)
+            return original_list(page_id)
+        self.notion.list_comments = counting_list
+
+        for index, status in enumerate(("完成", "放弃")):
+            self.notion.update("page-1", status=status)
+            self.incoming("@codex 不应触发", f"closed-{index}")
+            await self.worker().scan()
+            self.assertEqual(value(self.notion.p, "状态"), status)
+        self.assertEqual(self.calls, 5)
+        self.assertEqual(scanned_ids, [])
 
     async def test_bot_and_pre_activation_comments_never_trigger(self):
         self.notion.update("page-1", status="草稿")
@@ -2928,7 +2943,7 @@ print(json.dumps({"type": "result", "subtype": "success", "session_id": "claude-
                               ("2026-12-10T03:00:00+00:00",))
         self.notion.update("page-1", status="草稿", summary="原草稿摘要")
         self.add_card("page-2", "demo")
-        self.notion.update("page-2", status="完成", summary="已完成，等你验收。")
+        self.notion.update("page-2", status="待我验收", summary="已完成，等你验收。")
         self.incoming("@codex 开始分析", "c-wait", created="2026-12-10T03:14:00Z")
 
         original_list = self.notion.list_comments
@@ -3215,7 +3230,7 @@ print(json.dumps({"type": "result", "subtype": "success", "session_id": "claude-
             release.set()
             await job
 
-    async def test_cold_completed_cards_are_skipped_between_sweeps_and_hot_cards_stay_immediate(self):
+    async def test_completed_and_abandoned_cards_skip_comment_scan_and_auto_actions(self):
         self.store.db.execute("UPDATE metadata SET value=? WHERE key='comments_since'",
                               ("2026-12-01T00:00:00+00:00",))
         now_dt = datetime(2026, 12, 10, 12, 0, tzinfo=timezone.utc)
@@ -3223,15 +3238,19 @@ print(json.dumps({"type": "result", "subtype": "success", "session_id": "claude-
         recent_time = (now_dt - timedelta(hours=1)).isoformat()
 
         self.notion.p["last_edited_time"] = old_time
-        self.notion.update("page-1", status="完成")  # cold completed
+        self.notion.update("page-1", status="完成")  # old completed
 
         self.add_card("page-recent", "demo")
         self.notion.card("page-recent")["last_edited_time"] = recent_time
-        self.notion.update("page-recent", status="完成")  # hot: edited within 24h
+        self.notion.update("page-recent", status="完成")  # recently completed
+
+        self.add_card("page-abandoned", "demo")
+        self.notion.card("page-abandoned")["last_edited_time"] = recent_time
+        self.notion.update("page-abandoned", status="放弃")  # abandoned
 
         self.add_card("page-active", "demo")
         self.notion.card("page-active")["last_edited_time"] = old_time
-        self.notion.update("page-active", status="待我验收")  # hot: non-completed status
+        self.notion.update("page-active", status="待我验收")  # open card
 
         self.add_card("page-retry", "demo")
         self.notion.card("page-retry")["last_edited_time"] = old_time
@@ -3241,84 +3260,343 @@ print(json.dumps({"type": "result", "subtype": "success", "session_id": "claude-
 
         self.add_card("page-action", "demo")
         self.notion.card("page-action")["last_edited_time"] = old_time
-        self.notion.update("page-action", status="完成")
+        self.notion.update("page-action", status="放弃")
         self.store.put({
             "id": "run-action", "page_id": "page-action", "phase": "complete", "agent": "Codex",
+            "ended_at": old_time,
             "actions": [{"kind": "派单", "agent": "Claude Code", "task": "审查"}],
         })
 
-        self.add_card("page-stopped", "demo")
-        self.notion.card("page-stopped")["last_edited_time"] = old_time
-        self.notion.update("page-stopped", status="完成")
-        self.store.put({
-            "id": "run-stopped", "page_id": "page-stopped", "phase": "complete", "agent": "Codex",
-            "actions": [{"kind": "派单", "agent": "Claude Code", "task": "审查", "stopped": "已关闭"}],
-            "comment_operations": {"stop-派单": {"comment_id": "notice-1"}},
-        })
-
-        cold_comment = self.incoming("@codex 补充老卡", "cold-comment", created="2026-12-10T11:55:00Z")
+        closed_comment = self.incoming("@codex 关闭卡片不应触发", "closed-comment", created="2026-12-10T11:55:00Z")
         scanned_ids = []
 
         def list_comments(page_id):
             scanned_ids.append(page_id)
-            return [cold_comment] if page_id == "page-1" else []
+            return [closed_comment] if page_id in ("page-1", "page-recent", "page-abandoned") else []
 
         self.notion.list_comments = list_comments
         worker = self.worker()
 
         with patch("notion_agent.worker.datetime", wraps=datetime) as clock:
             clock.now.return_value = now_dt
-            await worker.scan(background=True, include_cold_comments=False)
-            self.assertEqual(set(scanned_ids), {"page-recent", "page-active", "page-retry", "page-action"})
-            self.assertFalse(self.store.triggered("page-1", "cold-comment", "Codex"))
-
+            await worker.scan(background=True)
+            self.assertEqual(scanned_ids, ["page-active"])
             scanned_ids.clear()
-            await worker.scan(background=True, include_cold_comments=True)
-            self.assertIn("page-1", scanned_ids)
-            self.assertIn("page-stopped", scanned_ids)
-            self.assertTrue(self.store.triggered("page-1", "cold-comment", "Codex"))
-        for _, job in list(worker.jobs.values()):
-            await job
+            await worker.scan(background=False)
+            self.assertEqual(scanned_ids, ["page-active"])
 
-    async def test_serve_schedules_cold_sweeps_and_resets_backoff_on_recovery(self):
+        self.assertEqual(self.calls, 0)
+        self.assertFalse(self.store.triggered("page-1", "closed-comment", "Codex"))
+        self.assertIsNone(self.store.get_network_retry("card", "page-retry"))
+        self.assertEqual(value(self.notion.card("page-1"), "状态"), "完成")
+        self.assertEqual(value(self.notion.card("page-recent"), "状态"), "完成")
+        self.assertEqual(value(self.notion.card("page-abandoned"), "状态"), "放弃")
+        self.assertEqual(value(self.notion.card("page-action"), "状态"), "放弃")
+        self.assertEqual(self.notion.comments, {})
+
+    async def test_closed_card_recheck_before_claim_blocks_just_closed_comment_and_todo(self):
+        # 1. Comment scanned while open, card closed to 完成 before accept() re-reads page.
+        for status in ("完成", "放弃"):
+            self.notion.update("page-1", status="待我验收")
+            self.notion.incoming_comments = []
+            self.incoming(f"@codex 刚关闭 {status}", f"race-close-{status}")
+            original_list = self.notion.list_comments
+
+            def close_after_list(page_id, target_status=status):
+                items = original_list(page_id)
+                self.notion.update(page_id, status=target_status)
+                return items
+
+            self.notion.list_comments = close_after_list
+            await self.worker().scan()
+            self.assertEqual(self.calls, 0)
+            self.assertEqual(value(self.notion.p, "状态"), status)
+            self.assertFalse(self.store.all())
+            self.assertEqual(self.notion.comments, {})
+            self.assertTrue(self.store.is_card_closed("page-1"))
+            self.notion.list_comments = original_list
+
+        # 2. Card closed during body read without last_edited_time change (same minute in Notion).
+        self.store.db.execute("DELETE FROM card_comment_state")
+        self.notion.update("page-1", status="待我验收")
+        self.notion.incoming_comments = []
+        self.incoming("@codex 读正文期间关闭", "race-body-close")
+        original_body = self.notion.body
+
+        def close_during_body(page_id):
+            self.notion.update(page_id, status="完成")
+            return original_body(page_id)
+
+        self.notion.body = close_during_body
+        await self.worker().scan()
+        self.notion.body = original_body
+        self.assertEqual(self.calls, 0)
+        self.assertEqual(value(self.notion.p, "状态"), "完成")
+        self.assertFalse(self.store.all())
+        self.assertEqual(self.notion.comments, {})
+        self.assertTrue(self.store.is_card_closed("page-1"))
+
+        # 3. Card with validation problem closed before comment_problem() posts notice.
+        self.store.db.execute("DELETE FROM card_comment_state")
+        self.notion.update("page-1", status="待我验收")
+        self.config.agents["Claude Code"]["enabled"] = False
+        self.notion.incoming_comments = []
+        self.incoming("@claude 未启用且刚关闭", "race-problem-close")
+        original_list = self.notion.list_comments
+
+        def close_before_problem(page_id):
+            items = original_list(page_id)
+            self.notion.update(page_id, status="放弃")
+            return items
+
+        self.notion.list_comments = close_before_problem
+        await self.worker().scan()
+        self.notion.list_comments = original_list
+        self.assertEqual(self.calls, 0)
+        self.assertEqual(value(self.notion.p, "状态"), "放弃")
+        self.assertEqual(self.notion.comments, {})
+
+        # 4. To-do card closed during body read without last_edited_time change is neither claimed nor drafted.
+        self.store.db.execute("DELETE FROM card_comment_state")
+        self.notion.incoming_comments = []
+        self.notion.update("page-1", status="待办")
+        self.notion.body = close_during_body
+        await self.worker().scan()
+        self.notion.body = original_body
+        self.assertEqual(self.calls, 0)
+        self.assertEqual(value(self.notion.p, "状态"), "完成")
+        self.assertFalse(self.store.all())
+
+    async def test_reopened_card_ignores_old_closed_mentions_and_allows_new_instructions(self):
+        self.store.db.execute("UPDATE metadata SET value=? WHERE key='comments_since'",
+                              ("2026-12-01T00:00:00+00:00",))
+        for idx, closed_status in enumerate(("完成", "放弃")):
+            base_hour = 10 + idx * 2
+            self.notion.update("page-1", status=closed_status)
+            self.notion.p["last_edited_time"] = f"2026-12-10T{base_hour:02d}:00:00Z"
+            self.incoming(f"@codex 关闭期间旧指令 {idx}", f"old-closed-{idx}",
+                          created=f"2026-12-10T{base_hour:02d}:05:00Z")
+
+            with patch("notion_agent.worker.datetime", wraps=datetime) as clock:
+                clock.now.return_value = datetime(2026, 12, 10, base_hour, 10, 5, tzinfo=timezone.utc)
+                await self.worker().scan()
+            self.assertEqual(self.calls, idx)
+            self.assertEqual(value(self.notion.p, "状态"), closed_status)
+
+            # Persist across restart before reopening.
+            self.restart()
+            self.notion.update("page-1", status="待我验收")
+            self.notion.p["last_edited_time"] = f"2026-12-10T{base_hour:02d}:15:00Z"
+            with patch("notion_agent.worker.datetime", wraps=datetime) as clock:
+                clock.now.return_value = datetime(2026, 12, 10, base_hour, 15, 20, tzinfo=timezone.utc)
+                await self.worker().scan()
+            self.assertEqual(self.calls, idx)
+            self.assertFalse(self.store.triggered("page-1", f"old-closed-{idx}", "Codex"))
+
+            # A new instruction after reopen runs normally.
+            self.incoming(f"@codex 重开后新指令 {idx}", f"new-open-{idx}",
+                          created=f"2026-12-10T{base_hour:02d}:16:00Z")
+            with patch("notion_agent.worker.datetime", wraps=datetime) as clock:
+                clock.now.return_value = datetime(2026, 12, 10, base_hour, 16, 20, tzinfo=timezone.utc)
+                await self.worker().scan()
+            self.assertEqual(self.calls, idx + 1)
+            self.assertTrue(self.store.triggered("page-1", f"new-open-{idx}", "Codex"))
+            self.assertFalse(self.store.triggered("page-1", f"old-closed-{idx}", "Codex"))
+
+    async def test_reopened_card_allows_immediate_same_minute_new_comment_and_blocks_offline_closed_comment(self):
+        self.store.db.execute("UPDATE metadata SET value=? WHERE key='comments_since'",
+                              ("2026-12-01T00:00:00+00:00",))
+        # Scenario A: Reopen + immediate comment within the same Notion minute as last closed poll.
+        self.notion.update("page-1", status="完成")
+        self.notion.p["last_edited_time"] = "2026-12-10T10:00:00Z"
+        self.incoming("@codex 关闭期间旧指令", "old-prev-min", created="2026-12-10T10:05:00Z")
+        with patch("notion_agent.worker.datetime", wraps=datetime) as clock:
+            clock.now.return_value = datetime(2026, 12, 10, 10, 15, 5, tzinfo=timezone.utc)
+            await self.worker().scan()
+
+        self.notion.update("page-1", status="待我验收")
+        self.notion.p["last_edited_time"] = "2026-12-10T10:15:00Z"
+        self.incoming("@codex 重开后立刻补充", "immediate-same-min", created="2026-12-10T10:15:00Z")
+        with patch("notion_agent.worker.datetime", wraps=datetime) as clock:
+            clock.now.return_value = datetime(2026, 12, 10, 10, 15, 35, tzinfo=timezone.utc)
+            await self.worker().scan()
+        self.assertEqual(self.calls, 1)
+        self.assertFalse(self.store.triggered("page-1", "old-prev-min", "Codex"))
+        self.assertTrue(self.store.triggered("page-1", "immediate-same-min", "Codex"))
+
+        # Scenario B: Worker offline/asleep while closed, old comment posted while closed, then reopened.
+        self.notion.update("page-1", status="放弃")
+        self.notion.p["last_edited_time"] = "2026-12-10T11:00:00Z"
+        with patch("notion_agent.worker.datetime", wraps=datetime) as clock:
+            clock.now.return_value = datetime(2026, 12, 10, 11, 0, 5, tzinfo=timezone.utc)
+            await self.worker().scan()
+
+        self.incoming("@codex 离线关闭期间旧评论", "offline-closed", created="2026-12-10T11:30:00Z")
+        self.notion.update("page-1", status="待我验收")
+        self.notion.p["last_edited_time"] = "2026-12-10T12:00:00Z"
+        with patch("notion_agent.worker.datetime", wraps=datetime) as clock:
+            clock.now.return_value = datetime(2026, 12, 10, 12, 5, 0, tzinfo=timezone.utc)
+            await self.worker().scan()
+        self.assertEqual(self.calls, 1)
+        self.assertFalse(self.store.triggered("page-1", "offline-closed", "Codex"))
+
+        # Subsequent edit on reopened card must not advance cutoff past comments already allowed.
+        self.incoming("@codex 恢复后新评论", "after-wake", created="2026-12-10T12:06:00Z")
+        with patch("notion_agent.worker.datetime", wraps=datetime) as clock:
+            clock.now.return_value = datetime(2026, 12, 10, 12, 6, 30, tzinfo=timezone.utc)
+            await self.worker().scan()
+        self.assertEqual(self.calls, 2)
+        self.assertTrue(self.store.triggered("page-1", "after-wake", "Codex"))
+
+    async def test_reopened_card_suppresses_pre_close_followup_steer_and_auto_handoff(self):
+        self.store.db.execute("UPDATE metadata SET value=? WHERE key='comments_since'",
+                              ("2026-12-01T00:00:00+00:00",))
+        self.enable_claude()
+        self.store.put({
+            "id": "run-1", "page_id": "page-1", "phase": "complete", "agent": "Codex",
+            "session_id": "codex-sess-1",
+            "started_at": "2026-12-10T09:50:00+00:00", "ended_at": "2026-12-10T09:55:00+00:00",
+            "snapshot": {"project": "demo", "delegation_allowed": True, "title": "测试任务",
+                         "body": "正文", "machine": "test-machine", "agent": "Codex", "kind": "调研"},
+            "project_settings": {"path": self.config.projects["demo"]["path"]},
+            "workspace": self.config.projects["demo"]["path"],
+            "answer": "已完成。\n@claude 请审查",
+            "actions": [{"kind": "派单", "agent": "Claude Code", "task": "请审查"}],
+        })
+        steer_comment = {
+            "id": "steer-old", "discussion_id": "human-thread",
+            "created_time": "2026-12-10T09:52:00Z",
+            "created_by": {"id": "human", "type": "person"},
+            "rich_text": rich("@codex 关闭前未执行补充"),
+        }
+        self.store.put_steer({
+            "page_id": "page-1", "agent": "Codex", "run_id": "run-1",
+            "comment": steer_comment, "status": "followup",
+            "notice": {"comment_id": "steer-notice-1"},
+        })
+
+        self.notion.update("page-1", status="完成", run_id="run-1")
+        self.notion.p["last_edited_time"] = "2026-12-10T10:00:00Z"
+        with patch("notion_agent.worker.datetime", wraps=datetime) as clock:
+            clock.now.return_value = datetime(2026, 12, 10, 10, 5, 0, tzinfo=timezone.utc)
+            await self.worker().scan()
+        self.assertEqual(self.calls, 0)
+
+        self.notion.update("page-1", status="待我验收")
+        self.notion.p["last_edited_time"] = "2026-12-10T10:15:00Z"
+        with patch("notion_agent.worker.datetime", wraps=datetime) as clock:
+            clock.now.return_value = datetime(2026, 12, 10, 10, 15, 20, tzinfo=timezone.utc)
+            await self.worker().scan()
+        self.assertEqual(self.calls, 0)
+        self.assertFalse(self.store.triggered("page-1", "steer-old", "Codex"))
+        self.assertFalse(self.store.triggered("page-1", "auto:run-1:派单", "Claude Code"))
+
+        # Fresh @ after reopen still resumes Codex normally.
+        self.incoming("@codex 重开后的新任务", "fresh-after-reopen", created="2026-12-10T10:16:00Z")
+        with patch("notion_agent.worker.datetime", wraps=datetime) as clock:
+            clock.now.return_value = datetime(2026, 12, 10, 10, 16, 20, tzinfo=timezone.utc)
+            await self.worker().scan()
+        self.assertEqual(self.calls, 1)
+        self.assertTrue(self.store.triggered("page-1", "fresh-after-reopen", "Codex"))
+
+    async def test_parent_child_independent_scheduling_with_closed_parent_or_child(self):
+        self.store.db.execute("UPDATE metadata SET value=? WHERE key='comments_since'",
+                              ("2026-12-01T00:00:00+00:00",))
+        child, parent, root, _ = self.subitem_tree()
+        # Closed parent (放弃) with @codex comment must not trigger, while open child inherits & runs on @claude.
+        parent["properties"]["状态"]["status"]["name"] = "放弃"
+        child["properties"]["状态"]["status"]["name"] = "待我验收"
+        parent_comment = self.incoming("@codex 父卡已放弃不应触发", "parent-closed-comment",
+                                       created="2026-12-10T11:50:00Z")
+        child_comment = self.incoming("@claude 子卡独立续聊", "child-open-comment",
+                                      created="2026-12-10T11:50:00Z")
+        self.notion.incoming_comments = []
+        scanned_ids = []
+
+        def list_comments(page_id):
+            scanned_ids.append(page_id)
+            if page_id == parent["id"]:
+                return [parent_comment]
+            if page_id == child["id"]:
+                return [child_comment]
+            return []
+
+        self.notion.list_comments = list_comments
+        with patch("notion_agent.worker.datetime", wraps=datetime) as clock:
+            clock.now.return_value = datetime(2026, 12, 10, 11, 55, 0, tzinfo=timezone.utc)
+            await self.worker().scan()
+        self.assertTrue(all(page_id == child["id"] for page_id in scanned_ids))
+        self.assertGreaterEqual(len(scanned_ids), 1)
+        self.assertEqual(self.calls, 1)
+        self.assertEqual(value(parent, "状态"), "放弃")
+        self.assertEqual(value(root, "状态"), "完成")
+        self.assertFalse(self.store.history(parent["id"]))
+        self.assertEqual(len(self.store.history(child["id"])), 1)
+        self.assertEqual(self.store.history(child["id"])[0]["agent"], "Claude Code")
+
+        # Conversely, open parent runs while closed child (放弃) is skipped, and parent's old closed comment stays ignored.
+        parent["properties"]["状态"]["status"]["name"] = "待我验收"
+        parent["last_edited_time"] = "2026-12-10T12:00:00Z"
+        child["properties"]["状态"]["status"]["name"] = "放弃"
+        parent_open_comment = self.incoming("@claude 父卡重开后新指令", "parent-open-comment",
+                                            created="2026-12-10T12:01:00Z")
+        child_closed_comment = self.incoming("@codex 子卡放弃不应触发", "child-closed-comment",
+                                             created="2026-12-10T12:01:00Z")
+        self.notion.incoming_comments = []
+        scanned_ids.clear()
+
+        def list_comments_2(page_id):
+            scanned_ids.append(page_id)
+            if page_id == parent["id"]:
+                return [parent_comment, parent_open_comment]
+            if page_id == child["id"]:
+                return [child_closed_comment]
+            return []
+
+        self.notion.list_comments = list_comments_2
+        with patch("notion_agent.worker.datetime", wraps=datetime) as clock:
+            clock.now.return_value = datetime(2026, 12, 10, 12, 1, 10, tzinfo=timezone.utc)
+            await self.worker().scan()
+        self.assertTrue(all(page_id == parent["id"] for page_id in scanned_ids))
+        self.assertGreaterEqual(len(scanned_ids), 1)
+        self.assertEqual(self.calls, 2)
+        self.assertEqual(value(child, "状态"), "放弃")
+        self.assertEqual(len(self.store.history(parent["id"])), 1)
+        self.assertEqual(self.store.history(parent["id"])[0]["agent"], "Claude Code")
+        self.assertFalse(self.store.triggered(parent["id"], "parent-closed-comment", "Codex"))
+        self.assertEqual(len(self.store.history(child["id"])), 1)
+
+    async def test_serve_resets_backoff_on_recovery(self):
         self.config.poll_seconds = 30
         worker = self.worker()
         calls = []
         sleeps = []
-        clock = [100.0]
 
-        async def fake_scan(*, background=False, include_cold_comments=True):
-            calls.append(include_cold_comments)
+        async def fake_scan(*, background=False):
+            calls.append(background)
             if len(calls) == 2:
                 raise NotionError("transient blip")
             if len(calls) == 3:
                 raise NotionError("second blip")
-            if include_cold_comments:
-                worker._last_cold_comment_scan = clock[0]
 
         async def fake_sleep(delay):
             sleeps.append(delay)
-            if len(sleeps) == 4:
-                clock[0] += COLD_COMMENT_SCAN_SECONDS + 5
-            else:
-                clock[0] += delay
-            if len(sleeps) >= 5:
+            if len(sleeps) >= 4:
                 raise asyncio.CancelledError
 
         async def idle_progress():
             await asyncio.Future()
 
         with (patch("notion_agent.worker.load", return_value=self.config),
-              patch("notion_agent.worker.monotonic", side_effect=lambda: clock[0]),
               patch.object(worker, "scan", side_effect=fake_scan),
               patch.object(worker, "publish_progress", side_effect=idle_progress),
               patch("notion_agent.worker.asyncio.sleep", side_effect=fake_sleep)):
             with self.assertRaises(asyncio.CancelledError):
                 await worker.serve()
 
-        self.assertEqual(calls, [True, False, False, False, True])
-        # Tick 1 ok (30s) -> fail 1 (15s) -> fail 2 (30s) -> recovered (30s) -> cold sweep ok (30s)
-        self.assertEqual(sleeps, [30, 15, 30, 30, 30])
+        self.assertEqual(calls, [True, True, True, True])
+        # Tick 1 ok (30s) -> fail 1 (15s) -> fail 2 (30s) -> recovered (30s)
+        self.assertEqual(sleeps, [30, 15, 30, 30])
 
     async def test_scan_avoids_duplicate_body_and_parent_reads_and_continues_once_after_reject(self):
         self.add_card("page-2", "demo")
@@ -3360,34 +3638,30 @@ print(json.dumps({"type": "result", "subtype": "success", "session_id": "claude-
         # Parent and root are already in rows from query(), so discovery needs 0 extra page() calls.
         self.assertEqual(page_calls, [])
 
-    async def test_guarded_scan_does_not_advance_cold_comment_timer(self):
+    async def test_guarded_scan_blocks_claims_until_cleared_and_keeps_closed_cards_excluded(self):
         self.store.db.execute("UPDATE metadata SET value=? WHERE key='comments_since'",
                               ("2026-12-01T00:00:00+00:00",))
         now_dt = datetime(2026, 12, 10, 12, 0, tzinfo=timezone.utc)
-        self.notion.p["last_edited_time"] = (now_dt - timedelta(days=3)).isoformat()
         self.notion.update("page-1", status="完成")
-        cold_comment = self.incoming("@codex 恢复后扫老卡", "cold-after-guard", created="2026-12-10T11:55:00Z")
+        self.add_card("page-open", "demo")
+        self.notion.update("page-open", status="待我验收")
+        open_comment = self.incoming("@codex 恢复后扫活跃卡", "open-after-guard", created="2026-12-10T11:55:00Z")
         self.store.put({"id": "held-run", "page_id": "other-page", "phase": "hold"})
 
         scanned_ticks = []
         def list_comments(page_id):
             scanned_ticks.append((ticks, page_id))
-            return [cold_comment] if page_id == "page-1" else []
+            return [open_comment] if page_id == "page-open" else []
         self.notion.list_comments = list_comments
 
         self.config.poll_seconds = 30
         worker = self.worker()
-        clock = [100.0]
         ticks = 0
-        timer_after_guard = []
 
         async def fake_sleep(delay):
             nonlocal ticks
             ticks += 1
-            clock[0] += delay
             if ticks == 1:
-                timer_after_guard.append(worker._last_cold_comment_scan)
-                # Guard clears before tick 2, well inside the 5-minute cold interval.
                 held = self.store.get("held-run")
                 held["phase"] = "complete"
                 self.store.put(held)
@@ -3398,7 +3672,6 @@ print(json.dumps({"type": "result", "subtype": "success", "session_id": "claude-
             await asyncio.Future()
 
         with (patch("notion_agent.worker.load", return_value=self.config),
-              patch("notion_agent.worker.monotonic", side_effect=lambda: clock[0]),
               patch("notion_agent.worker.datetime", wraps=datetime) as dt_clock,
               patch.object(worker, "publish_progress", side_effect=idle_progress),
               patch("notion_agent.worker.asyncio.sleep", side_effect=fake_sleep)):
@@ -3406,10 +3679,10 @@ print(json.dumps({"type": "result", "subtype": "success", "session_id": "claude-
             with self.assertRaises(asyncio.CancelledError):
                 await worker.serve()
 
-        self.assertEqual(timer_after_guard, [None])
-        self.assertTrue(all(tick == 1 and page_id == "page-1" for tick, page_id in scanned_ticks))
-        self.assertTrue(self.store.triggered("page-1", "cold-after-guard", "Codex"))
-        self.assertEqual(worker._last_cold_comment_scan, 130.0)
+        self.assertTrue(scanned_ticks)
+        self.assertTrue(all(tick == 1 and page_id == "page-open" for tick, page_id in scanned_ticks))
+        self.assertTrue(self.store.triggered("page-open", "open-after-guard", "Codex"))
+        self.assertEqual(value(self.notion.p, "状态"), "完成")
 
     async def test_earlier_ready_card_is_not_delayed_by_slow_later_card_in_same_batch(self):
         self.add_card("page-2", "demo")
@@ -4204,7 +4477,6 @@ class UnitTests(unittest.TestCase):
         self.assertEqual(scan_retry_delay(90, 4, transient), 90)
         self.assertEqual(scan_retry_delay(30, 1100, transient), 60)
         self.assertEqual(scan_retry_delay(30, 1100, rejected), 300)
-        self.assertEqual(COLD_COMMENT_SCAN_SECONDS, 300)
 
 
 if __name__ == "__main__":

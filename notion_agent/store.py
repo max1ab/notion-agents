@@ -86,6 +86,12 @@ class Store:
             "last_failed_at TEXT NOT NULL, last_error TEXT NOT NULL DEFAULT '', "
             "data TEXT NOT NULL DEFAULT '{}', PRIMARY KEY(scope, target_id))"
         )
+        self.db.execute(
+            "CREATE TABLE IF NOT EXISTS card_comment_state ("
+            "page_id TEXT PRIMARY KEY, is_closed INTEGER NOT NULL DEFAULT 0, "
+            "closed_seen_at TEXT NOT NULL DEFAULT '', closed_edited_at TEXT NOT NULL DEFAULT '', "
+            "comment_cutoff TEXT NOT NULL DEFAULT '')"
+        )
         self.db.commit()
 
     @property
@@ -104,6 +110,62 @@ class Store:
     def triggered(self, page_id, comment_id, agent):
         return self.db.execute("SELECT 1 FROM comment_triggers WHERE page_id=? AND comment_id=? AND agent=?",
                                (page_id, comment_id, agent)).fetchone() is not None
+
+    @staticmethod
+    def _later_iso(first: str, second: str) -> str:
+        if not first:
+            return second
+        if not second:
+            return first
+        try:
+            first_dt = datetime.fromisoformat(first.replace("Z", "+00:00"))
+            second_dt = datetime.fromisoformat(second.replace("Z", "+00:00"))
+            return first if first_dt >= second_dt else second
+        except (AttributeError, TypeError, ValueError):
+            return max(first, second)
+
+    def card_comment_state(self, page_id: str):
+        row = self.db.execute(
+            "SELECT is_closed, closed_seen_at, closed_edited_at, comment_cutoff "
+            "FROM card_comment_state WHERE page_id=?",
+            (page_id,),
+        ).fetchone()
+        if not row:
+            return None
+        return {
+            "is_closed": bool(row[0]),
+            "closed_seen_at": row[1],
+            "closed_edited_at": row[2],
+            "comment_cutoff": row[3],
+        }
+
+    def is_card_closed(self, page_id: str) -> bool:
+        state = self.card_comment_state(page_id)
+        return bool(state and state["is_closed"])
+
+    def mark_card_closed(self, page_id: str, seen_at: str, edited_at: str = ""):
+        with self.db:
+            existing = self.card_comment_state(page_id)
+            cutoff = existing["comment_cutoff"] if existing else ""
+            latest_seen = self._later_iso(existing["closed_seen_at"], seen_at) if existing and existing["is_closed"] else seen_at
+            self.db.execute(
+                "INSERT INTO card_comment_state VALUES (?, 1, ?, ?, ?) "
+                "ON CONFLICT(page_id) DO UPDATE SET is_closed=1, closed_seen_at=excluded.closed_seen_at, "
+                "closed_edited_at=excluded.closed_edited_at, comment_cutoff=excluded.comment_cutoff",
+                (page_id, latest_seen, edited_at or "", cutoff),
+            )
+
+    def mark_card_reopened(self, page_id: str, cutoff: str):
+        with self.db:
+            existing = self.card_comment_state(page_id)
+            merged_cutoff = self._later_iso(existing["comment_cutoff"], cutoff) if existing else cutoff
+            seen_at = existing["closed_seen_at"] if existing else ""
+            edited_at = existing["closed_edited_at"] if existing else ""
+            self.db.execute(
+                "INSERT INTO card_comment_state VALUES (?, 0, ?, ?, ?) "
+                "ON CONFLICT(page_id) DO UPDATE SET is_closed=0, comment_cutoff=excluded.comment_cutoff",
+                (page_id, seen_at, edited_at, merged_cutoff),
+            )
 
     def steers(self, page_id=None, *, outstanding=False):
         query = "SELECT status, data FROM comment_steers"

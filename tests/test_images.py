@@ -598,6 +598,35 @@ class WorkerImageTests(unittest.IsolatedAsyncioTestCase):
         with self.assertRaisesRegex(ValueError, "暂不支持的 image"):
             self.notion.body("guide-1")
 
+    async def test_closing_card_during_image_download_aborts_claim_and_releases_in_flight(self):
+        self.notion.update("page-1", status="待我验收")
+        self.notion.set_blocks("page-1", [
+            image_block("img-race", "https://s3.example/race"),
+        ])
+        self.notion.downloads["https://s3.example/race"] = PNG_A
+        self.notion.incoming_comments = [{
+            "id": "c-img-race",
+            "discussion_id": "d-img-race",
+            "created_time": "2099-01-01T00:00:00Z",
+            "created_by": {"id": "user-1", "type": "person"},
+            "rich_text": [{"plain_text": "@codex 请看这张图"}],
+        }]
+        original_download = self.notion.download_image
+
+        def close_during_download(url, **kwargs):
+            data = original_download(url, **kwargs)
+            self.notion.update("page-1", status="放弃")
+            return data
+
+        self.notion.download_image = close_during_download
+        worker = Worker(self.config, self.notion, self.store, self.fake_runner)
+        await worker.scan()
+        self.assertEqual(len(self.runs), 0)
+        self.assertEqual(self.store.all(), [])
+        self.assertEqual(value(self.notion.p, "状态"), "放弃")
+        self.assertEqual(worker._in_flight_images, {})
+        self.assertTrue(self.store.is_card_closed("page-1"))
+
     def test_agy_acp_probe_parses_initialize_response(self):
         class FakeProc:
             def __init__(self, out):
