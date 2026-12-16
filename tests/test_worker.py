@@ -22,7 +22,7 @@ from notion_agent.notion import (Notion, NotionError, NotionRequestRejected, Com
                                  ExecutionWriteUncertain, PROJECTS_SCHEMA_TTL_SECONDS,
                                  READ_TIMEOUT_SECONDS, WRITE_TIMEOUT_SECONDS,
                                  rich, text_of, value)
-from notion_agent.runners import command, execute, parse_events, child_environment
+from notion_agent.runners import command, live_command, execute, parse_events, child_environment
 from notion_agent.store import Store, instance_lock
 from notion_agent.worker import (Worker, outcome, readable_answer, mentioned_agents, prompt_for,
                                  scan_retry_delay)
@@ -721,6 +721,8 @@ print(json.dumps({"event": "result", "result": {"status": "SUCCESS", "conversati
     async def test_round_trip_cli_resume_and_lost_handoff_callback_replies(self):
         self.notion = RemoteCommentNotion(page())
         self.enable_claude()
+        self.config.agents["Codex"]["disable_memory_args"] = ["--disable", "plugins", "--disable", "hooks", "--disable", "memories"]
+        self.config.agents["Claude Code"]["disable_memory_args"] = ["--safe-mode"]
         self.notion.p["properties"]["禁用记忆"] = {"type": "checkbox", "checkbox": True}
         # Run the production command builder, child process and event parsers in both directions.
         script = self.root / "cli"
@@ -1613,6 +1615,7 @@ print(json.dumps({"type": "result", "subtype": "success", "session_id": "claude-
         self.assertNotIn("触发之后发出的补充", prompt)
 
     async def test_memory_checkbox_is_sampled_again_for_each_comment(self):
+        self.config.agents["Codex"]["disable_memory_args"] = ["--disable", "plugins", "--disable", "hooks", "--disable", "memories"]
         worker = self.worker()
         await worker.scan()
         self.assertFalse(self.store.all()[0]["snapshot"]["disable_memory"])
@@ -1624,6 +1627,145 @@ print(json.dumps({"type": "result", "subtype": "success", "session_id": "claude-
             self.assertEqual(run["snapshot"]["disable_memory"], checked)
             self.assertEqual(run["resume_session_id"], "actual-session")
         self.assertEqual([r["snapshot"]["disable_memory"] for r in self.store.all()], [False, True, False])
+
+    async def test_missing_disable_memory_args_declines_without_silently_enabling_memory(self):
+        self.enable_claude()
+        self.notion.p["properties"]["禁用记忆"] = {"type": "checkbox", "checkbox": True}
+        worker = self.worker()
+
+        dry = await worker.scan(dry_run=True)
+        self.assertEqual(len(dry), 1)
+        self.assertFalse(dry[0]["eligible"])
+        self.assertIn("disable_memory_args", dry[0]["reason"])
+
+        await worker.scan()
+        self.assertEqual(self.calls, 0)
+        self.assertEqual(value(self.notion.p, "状态"), "草稿")
+        self.assertIn("disable_memory_args", value(self.notion.p, "运行摘要"))
+
+        # Comment follow-up for Claude Code without disable_memory_args is also declined explicitly.
+        self.incoming("@claude 请用无记忆模式检查")
+        await worker.scan()
+        self.assertEqual(self.calls, 0)
+        self.assertTrue(any("disable_memory_args" in text and "暂未接单" in text for text in self.notion.comments.values()))
+
+        # Unsupported Codex app-server option in disable_memory_args is rejected when live_steer is enabled.
+        self.config.agents["Codex"]["disable_memory_args"] = ["--unknown-flag"]
+        self.notion.update("page-1", status="待办")
+        await worker.scan()
+        self.assertEqual(self.calls, 0)
+        self.assertEqual(value(self.notion.p, "状态"), "草稿")
+        self.assertIn("agents.Codex.disable_memory_args", value(self.notion.p, "运行摘要"))
+
+        # Automatic handoff stops when target agent lacks disable_memory_args.
+        self.config.agents["Codex"]["disable_memory_args"] = ["--disable", "plugins", "--disable", "hooks", "--disable", "memories"]
+        self.notion.update("page-1", status="待办")
+        await Worker(self.config, self.notion, self.store, self.delegate).scan()
+        self.assertEqual(self.calls, 1)
+        await Worker(self.config, self.notion, self.store, self.delegate).scan()
+        self.assertEqual(self.calls, 1)
+        self.assertTrue(any("自动派单停止" in text and "disable_memory_args" in text for text in self.notion.comments.values()))
+
+    async def test_cli_startup_failure_reports_safe_diagnostics_and_never_leaks_credentials(self):
+        # Inject mock credentials into stderr, JSON protocol error, live RPC exception, and prelaunch error.
+        secrets = (
+            "MOCK-STDERR-BEARER-999",
+            "MOCK-STDERR-APIKEY-888",
+            "MOCK-PROXY-PASS-777",
+            "MOCK-PROTO-SECRET-666",
+            "MOCK-EXC-SECRET-555",
+            "MOCK-PRELAUNCH-444",
+        )
+
+        def assert_no_secrets_in_notion(card, run):
+            summary = value(card, "运行摘要")
+            exits = [
+                summary,
+                run.get("timeline_answer") or "",
+                run.get("reply_notice") or "",
+                self.notion.timeline_text(),
+                *self.notion.comments.values(),
+            ]
+            combined = "\n".join(exits)
+            for secret in secrets:
+                self.assertNotIn(secret, combined)
+
+        # 1) One-shot exec mode: invalid transport + mock credentials in stderr and protocol error event.
+        script = self.root / "bad-codex"
+        script.write_text("""#!/usr/bin/env python3
+import json, sys
+sys.stderr.write("WARNING: proceeding, even though we could not create PATH aliases: File exists (os error 17)\\n")
+sys.stderr.write("Authorization: Bearer MOCK-STDERR-BEARER-999\\n")
+sys.stderr.write("HTTPS_PROXY=https://user:MOCK-PROXY-PASS-777@proxy.internal API_KEY=MOCK-STDERR-APIKEY-888\\n")
+sys.stderr.write("Error: invalid transport\\nin `mcp_servers.hindsight`\\n")
+print(json.dumps({"type": "error", "message": "upstream failed with token=MOCK-PROTO-SECRET-666"}))
+sys.exit(1)
+""")
+        script.chmod(0o700)
+        self.config.agents["Codex"]["command"] = str(script)
+        self.config.agents["Codex"]["disable_memory_args"] = [
+            "--disable", "plugins", "--disable", "hooks", "--disable", "memories",
+            "-c", "mcp_servers.hindsight.enabled=false",
+        ]
+        self.notion.p["properties"]["禁用记忆"] = {"type": "checkbox", "checkbox": True}
+
+        await Worker(self.config, self.notion, self.store).scan()
+        run = self.store.all()[-1]
+        self.assertEqual(run["phase"], "complete")
+        self.assertEqual(run["target_status"], "需处理")
+        self.assertEqual(value(self.notion.p, "状态"), "需处理")
+        self.assertIn("启动失败", value(self.notion.p, "运行摘要"))
+        self.assertIn("invalid transport：mcp_servers.hindsight", value(self.notion.p, "运行摘要"))
+        self.assertIn("Agent 启动失败", run["timeline_answer"])
+        self.assertIn("invalid transport：mcp_servers.hindsight", run["timeline_answer"])
+        self.assertIn("退出码：`1`", run["timeline_answer"])
+        self.assertIn("本机", run["timeline_answer"])
+        assert_no_secrets_in_notion(self.notion.p, run)
+        # Raw stderr remains preserved locally for operator troubleshooting.
+        local_stderr = (Path(run["run_dir"]) / "stderr.log").read_text()
+        self.assertIn("MOCK-STDERR-BEARER-999", local_stderr)
+        self.assertNotIn("stderr_excerpt", run)
+
+        # 2) Live app-server mode: RPC error containing a mock credential + credentials in stderr.
+        live_script = self.root / "bad-live-codex"
+        live_script.write_text("""#!/usr/bin/env python3
+import json, sys
+line = sys.stdin.readline()
+req = json.loads(line)
+sys.stderr.write("Authorization: Bearer MOCK-STDERR-BEARER-999\\n")
+print(json.dumps({"id": req["id"], "error": {"code": -32000, "message": "unauthorized token=MOCK-EXC-SECRET-555"}}), flush=True)
+sys.exit(1)
+""")
+        live_script.chmod(0o700)
+        self.config.agents["Codex"]["command"] = str(live_script)
+        self.add_card("page-2", "demo")
+        self.notion.card("page-2")["properties"]["禁用记忆"] = {"type": "checkbox", "checkbox": True}
+        worker = Worker(self.config, self.notion, self.store)
+        await worker.scan(background=True)
+        for _, job in list(worker.jobs.values()):
+            await job
+        live_run = self.store.latest("page-2")
+        self.assertEqual(live_run["phase"], "complete")
+        self.assertEqual(live_run["target_status"], "需处理")
+        self.assertTrue(live_run.get("live_steer"))
+        self.assertEqual(value(self.notion.card("page-2"), "状态"), "需处理")
+        self.assertIn("启动失败", value(self.notion.card("page-2"), "运行摘要"))
+        self.assertIn("鉴权失败", value(self.notion.card("page-2"), "运行摘要"))
+        self.assertIn("Agent 启动失败", live_run["timeline_answer"])
+        self.assertIn("鉴权失败", live_run["timeline_answer"])
+        assert_no_secrets_in_notion(self.notion.card("page-2"), live_run)
+
+        # 3) Prelaunch failure with mock credential inside exception message never leaks to Notion.
+        self.add_card("page-3", "demo")
+        async def prelaunch_secret_fail(config, run, store):
+            raise OSError("cannot exec /private/MOCK-PRELAUNCH-444")
+        await Worker(self.config, self.notion, self.store, prelaunch_secret_fail).scan()
+        pre_run = self.store.latest("page-3")
+        self.assertEqual(pre_run["target_status"], "需处理")
+        self.assertEqual(value(self.notion.card("page-3"), "状态"), "需处理")
+        self.assertIn("启动失败", value(self.notion.card("page-3"), "运行摘要"))
+        self.assertIn("Agent 尚未启动", pre_run["timeline_answer"])
+        assert_no_secrets_in_notion(self.notion.card("page-3"), pre_run)
 
     async def test_execution_record_start_finish_resume_and_lost_response(self):
         self.config.execution_data_source_id = "execution-source"
@@ -3915,16 +4057,24 @@ class UnitTests(unittest.TestCase):
                 self.assertNotIn("--fork-session", argv)
 
     def test_per_process_memory_flags_for_new_and_resumed_sessions(self):
-        codex_flags = ["--disable", "plugins", "--disable", "hooks", "--disable", "memories",
-                       "-c", "mcp_servers.hindsight.enabled=false", "-c", "mcp_servers.openviking.enabled=false"]
+        codex_plugin_flags = ["--disable", "plugins", "--disable", "hooks", "--disable", "memories"]
+        codex_mcp_flags = [*codex_plugin_flags, "-c", "mcp_servers.hindsight.enabled=false",
+                           "-c", "mcp_servers.openviking.enabled=false"]
+        cases = (
+            ("Codex", codex_plugin_flags),
+            ("Codex", codex_mcp_flags),
+            ("Claude Code", ["--safe-mode"]),
+        )
         with tempfile.TemporaryDirectory() as directory:
-            for agent, flags in (("Codex", codex_flags), ("Claude Code", ["--safe-mode"])):
-                settings = {"command": "/cli", "args": ["--model", "example"]}
-                if agent == "Codex":
-                    settings["memory_mcp_servers"] = ["hindsight", "openviking"]
+            root = Path(directory)
+            for agent, flags in cases:
+                settings = {
+                    "command": "/cli",
+                    "args": ["--model", "example"],
+                    "disable_memory_args": list(flags),
+                }
                 for session in (None, "original-session"):
-                    with self.subTest(agent=agent, session=session):
-                        root = Path(directory)
+                    with self.subTest(agent=agent, flags=flags, session=session):
                         normal = command(agent, settings, root, session)
                         position = normal.index("example") + 1
                         self.assertEqual(command(agent, settings, root, session, disable_memory=True),
@@ -3932,6 +4082,77 @@ class UnitTests(unittest.TestCase):
                         self.assertEqual(settings["args"], ["--model", "example"])
                         for flag in flags:
                             self.assertNotIn(flag, normal)
+
+                        live_normal = live_command(agent, settings, root, session, False)
+                        live_disabled = live_command(agent, settings, root, session, True)
+                        if agent == "Codex":
+                            self.assertEqual(live_normal, ["/cli", "app-server", "--listen", "stdio://", "-c", 'model="example"'])
+                            self.assertEqual(live_disabled, live_normal + flags)
+                        else:
+                            live_pos = live_normal.index("example") + 1
+                            self.assertEqual(live_disabled, live_normal[:live_pos] + flags + live_normal[live_pos:])
+
+            # Explicit = forms also work in Codex live_command.
+            eq_settings = {
+                "command": "/cli",
+                "args": ["--sandbox=workspace-write"],
+                "disable_memory_args": ["--disable=plugins", "-c=mcp_servers.hindsight.enabled=false"],
+            }
+            self.assertEqual(
+                live_command("Codex", eq_settings, root, None, True),
+                ["/cli", "app-server", "--listen", "stdio://",
+                 "-c", 'sandbox_mode="workspace-write"',
+                 "--disable", "plugins",
+                 "-c", "mcp_servers.hindsight.enabled=false"],
+            )
+
+            # Missing or empty disable_memory_args must raise rather than silently enable memory.
+            for agent in ("Codex", "Claude Code", "agy"):
+                for bad in ({}, {"disable_memory_args": []}):
+                    settings = {"command": "/cli", **bad}
+                    with self.assertRaises(ValueError):
+                        command(agent, settings, root, None, disable_memory=True)
+                    with self.assertRaises(ValueError):
+                        live_command(agent, settings, root, None, True)
+
+    def test_disable_memory_args_config_and_migration_validation(self):
+        with tempfile.TemporaryDirectory() as td:
+            path = Path(td) / "config.toml"
+            # 1) Legacy memory_mcp_servers raises a clear migration error.
+            for legacy_value in ([], ["hindsight", "openviking"]):
+                data = initial()
+                data["agents"]["Codex"]["memory_mcp_servers"] = legacy_value
+                save(data, path)
+                with self.assertRaisesRegex(ValueError, "memory_mcp_servers 已移除.*disable_memory_args"):
+                    load(path)
+
+            # 2) Empty or malformed disable_memory_args is rejected.
+            for bad in ([], [""], ["   "], "--safe-mode", [123]):
+                data = initial()
+                data["agents"]["Codex"]["disable_memory_args"] = bad
+                save(data, path)
+                with self.assertRaisesRegex(ValueError, "disable_memory_args"):
+                    load(path)
+
+            # 3) agy rejects disable_memory_args.
+            data = initial()
+            data["agents"]["agy"] = {"command": "/usr/bin/true", "disable_memory_args": ["--safe-mode"]}
+            save(data, path)
+            with self.assertRaisesRegex(ValueError, "agy.*disable_memory_args"):
+                load(path)
+
+            # 4) Valid disable_memory_args loads cleanly for Codex and Claude Code.
+            data = initial()
+            data["agents"]["Codex"]["disable_memory_args"] = [
+                "--disable", "plugins", "--disable", "hooks", "--disable", "memories",
+                "-c", "mcp_servers.hindsight.enabled=false",
+            ]
+            data["agents"]["Claude Code"]["disable_memory_args"] = ["--safe-mode"]
+            save(data, path)
+            loaded = load(path)
+            self.assertEqual(loaded.agents["Codex"]["disable_memory_args"][-2:],
+                             ["-c", "mcp_servers.hindsight.enabled=false"])
+            self.assertEqual(loaded.agents["Claude Code"]["disable_memory_args"], ["--safe-mode"])
 
     def test_comment_list_paginates_and_bot_lookup_is_cached(self):
         notion = Notion("fake", "source")

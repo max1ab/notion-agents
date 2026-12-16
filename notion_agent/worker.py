@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 import copy
 import hashlib
+import inspect
 import json
 import logging
 import math
@@ -16,7 +17,17 @@ from pathlib import Path
 from . import agy, workspace
 from .config import AGENT_NAMES, load
 from .images import ImageCache, ImageError, image_capability_error, image_label
-from .notion import assignee, assignee_property, value, project_key, text_of, NotionError, NotionRequestRejected
+from .notion import (
+    assignee,
+    assignee_property,
+    value,
+    project_key,
+    text_of,
+    NotionError,
+    NotionRequestRejected,
+    TimelineReconcilePending,
+    TimelineWriteUncertain,
+)
 from .progress import (
     ProgressStream,
     PROGRESS_MESSAGE,
@@ -28,7 +39,15 @@ from .progress import (
     format_running_progress_summary,
     parse_iso,
 )
-from .runners import child_environment, execute, json_events, process_alive, parse_events
+from .runners import (
+    child_environment,
+    codex_app_server_args,
+    disable_memory_args_for,
+    execute,
+    json_events,
+    process_alive,
+    parse_events,
+)
 from .store import run_triggers, updates_issue_status
 
 log = logging.getLogger(__name__)
@@ -277,6 +296,86 @@ def outcome(answer):
     return {"task_outcome": "needs_attention", "tests": "未收到结构化验收声明", "limitations": "请人工核对输出"}
 
 
+def _read_local_stderr(run, *, max_bytes=32768):
+    run_dir = run.get("run_dir")
+    if not run_dir:
+        return ""
+    path = Path(run_dir) / "stderr.log"
+    if not path.is_file():
+        return ""
+    try:
+        with path.open("rb") as stream:
+            return stream.read(max_bytes).decode("utf-8", errors="replace")
+    except OSError:
+        return ""
+
+
+def diagnose_startup_failure(run):
+    """Return a strictly safe diagnostic string without forwarding raw stderr, exceptions, or protocol errors."""
+    raw_error = str(run.get("error") or "")
+    raw_protocol = str(run.get("protocol_error") or "")
+    exit_code = run.get("exit_code")
+    if step := run.get("prelaunch_failure"):
+        if problem := run.get("workspace_problem"):
+            return str(problem)
+        if "disable_memory_args" in raw_error and "未配置有效" in raw_error:
+            return "未配置有效的 disable_memory_args，请在 config.toml 中显式配置"
+        if "Codex App Server 不支持配置参数" in raw_error:
+            return "Codex 实时模式包含不支持的配置参数，请检查 config.toml 的 args 与 disable_memory_args"
+        if "Codex 参数" in raw_error and "缺少值" in raw_error:
+            return "Codex 配置参数缺少值，请检查 config.toml 的 args 与 disable_memory_args"
+        if "agy 暂不支持按任务禁用记忆" in raw_error:
+            return "agy 暂不支持按任务禁用记忆"
+        if "服务曾中断，未自动重跑" in raw_error:
+            return "服务曾中断，未自动重跑"
+        if "服务停止，任务中断" in raw_error:
+            return "服务停止，任务中断；请检查保留的工作区和日志"
+        if "派单条件变化" in raw_error:
+            return "启动前派单条件已变化，未启动 Agent"
+        return f"{step}失败，原始错误已保留在本机日志"
+
+    stderr_text = _read_local_stderr(run)
+    combined = "\n".join(part for part in (stderr_text, raw_protocol, raw_error) if part)
+    lowered = combined.lower()
+
+    if "invalid transport" in lowered:
+        match = re.search(r"in\s+`mcp_servers\.([A-Za-z0-9_-]{1,64})`", combined)
+        if match:
+            return f"MCP 配置无效（invalid transport：mcp_servers.{match.group(1)}），请检查本机 config.toml 的 disable_memory_args 或 CLI 配置"
+        return "MCP 配置无效（invalid transport），请检查本机 config.toml 的 disable_memory_args 或 CLI 配置"
+    if any(token in lowered for token in ("unrecognized option", "unexpected argument", "unknown option", "unknown flag")):
+        return "CLI 启动参数不被当前版本识别，请检查本机 config.toml 的 args 与 disable_memory_args"
+    if any(token in lowered for token in ("error loading config", "failed to load bootstrap configuration", "config.toml", "strict-config")):
+        return "CLI 配置文件读取或解析失败，请在本机检查 CLI 配置与权限"
+    if "原会话正在被其他进程占用" in combined or "already has an active writer" in lowered:
+        return "原会话正在被其他进程占用，请关闭占用该会话的窗口后重试"
+    if any(token in lowered for token in ("not logged in", "login required", "unauthorized", "authentication failed",
+                                          "invalid api key", "missing api key", "invalid_api_key")):
+        return "CLI 登录态或鉴权失败，请在本机重新登录或检查凭据配置"
+    if any(token in lowered for token in ("permission denied", "no such file or directory", "operation not permitted")):
+        return "CLI 可执行文件或本地路径访问受限，请在本机检查路径与权限"
+    if "执行超时，进程组已停止" in combined:
+        return "执行超时，进程组已停止"
+    if "服务停止，进程组已停止" in combined or "服务曾中断，未自动重跑" in combined:
+        return "服务中断，进程组已停止；请检查保留的工作区和本机日志"
+    if "Agent 流在确认轮次结束前关闭" in combined:
+        if exit_code not in (None, 0):
+            return f"Agent 进程在完成启动握手前退出（退出码 {exit_code}），原始错误已保留在本机日志"
+        return "Agent 进程在完成启动握手前退出，原始错误已保留在本机日志"
+    if exit_code not in (None, 0):
+        return f"Agent 启动异常退出（退出码 {exit_code}），原始错误已保留在本机日志"
+    return "Agent 启动失败，原始错误已保留在本机日志"
+
+
+def safe_startup_markdown(run, diagnostic):
+    lines = ["Agent 启动失败，未能完成本轮任务。", ""]
+    if run.get("exit_code") not in (None, 0):
+        lines.append(f"- 退出码：`{run['exit_code']}`")
+    lines.append(f"- 诊断：{diagnostic}")
+    lines.append("- 排查提示：原始 stderr、异常和事件日志仅保留在本机，请通过本机日志排查后重试。")
+    return "\n".join(lines)
+
+
 def readable_answer(answer):
     lines = answer.strip().splitlines()
     hidden = set()
@@ -494,8 +593,13 @@ class Worker:
             return MANUAL
         if agent not in c.agents or not c.agents[agent].get("enabled", True):
             return "Agent 未启用"
-        if agent == "agy" and checked(page, "禁用记忆"):
-            return "agy 暂不支持按任务禁用记忆"
+        if checked(page, "禁用记忆"):
+            try:
+                extra = disable_memory_args_for(agent, c.agents[agent])
+                if agent == "Codex" and c.agents[agent].get("live_steer", True):
+                    codex_app_server_args(extra, source_label="agents.Codex.disable_memory_args")
+            except ValueError as error:
+                return str(error)
         if not os.access(c.agents[agent]["command"], os.X_OK):
             return "Agent CLI 不存在或不可执行"
         if not value(page, "任务").strip():
@@ -582,17 +686,35 @@ class Worker:
         if run.get("delivery_format") in ("conversation", "page_timeline"):
             final_reply = readable_answer(final_answer)
             answer = readable_answer(run["answer"]) if "final_answer" in run else final_reply
-            answer = answer or "这次没能完成任务，需要你确认后再继续。"
+            succeeded = run.get("exit_code") == 0 and run.get("protocol_success") and not run.get("error")
+            startup_failed = (
+                not succeeded
+                and not run.get("session_id")
+                and (bool(run.get("prelaunch_failure")) or not answer)
+            )
+            startup_diagnostic = diagnose_startup_failure(run) if startup_failed else ""
+            if startup_diagnostic:
+                run["startup_diagnostic"] = startup_diagnostic
+            else:
+                run.pop("startup_diagnostic", None)
             if step := run.get("prelaunch_failure"):
                 answer = f"Agent 尚未启动，失败环节为{step}。请核对并修正该环节，再新增评论用 @ 点名 Agent 重试。"
                 if problem := run.get("workspace_problem"):
                     answer += "\n\n" + problem
+                elif startup_diagnostic:
+                    answer += f"\n诊断：{startup_diagnostic}"
+            elif not answer and not succeeded:
+                if startup_failed:
+                    answer = safe_startup_markdown(run, startup_diagnostic)
+                else:
+                    answer = "这次没能完成任务，需要你确认后再继续。原始日志保留在本机。"
+            elif not answer:
+                answer = "这次没能完成任务，需要你确认后再继续。"
             elif run.get("error") and run.get("answer"):
                 answer = "这次执行中断了，以下是已保存的回复，尚需核对：\n\n" + answer
             if run.get("workspace_ready"):
                 answer += (f"\n\n工作区 `{run['workspace']}`，分支 `{run['workspace_branch']}`，"
                            f"起点提交 `{run['workspace_base']}`。")
-            succeeded = run.get("exit_code") == 0 and run.get("protocol_success") and not run.get("error")
             run["actions"] = delegation_request(run, final_reply) if succeeded else []
             automatic = run.get("automatic")
             if run.get("delivery_format") == "conversation":
@@ -600,7 +722,9 @@ class Worker:
                     label = "自动" + automatic["kind"]
                     answer = label + " · " + run["agent"] + "\n\n" + answer
                     if not succeeded and not run.get("prelaunch_failure"):
-                        reason = run.get("error") or run.get("protocol_error") or f'CLI 未确认成功（退出码 {run.get("exit_code")}）'
+                        reason = (startup_diagnostic if startup_failed else
+                                  run.get("error") or run.get("protocol_error")
+                                  or f'CLI 未确认成功（退出码 {run.get("exit_code")}）')
                         answer += f"\n\n{label}失败：{reason}。可手动 @ Agent 继续。"
                 elif run["agent"] == "agy" and run.get("permission_denied"):
                     answer = "agy 有工具操作因权限被拒绝或跳过，本次验收未通过。\n\n" + answer
@@ -608,7 +732,9 @@ class Worker:
             else:
                 if automatic and not succeeded and not run.get("prelaunch_failure"):
                     label = "自动" + automatic["kind"]
-                    reason = run.get("error") or run.get("protocol_error") or f'CLI 未确认成功（退出码 {run.get("exit_code")}）'
+                    reason = (startup_diagnostic if startup_failed else
+                              run.get("error") or run.get("protocol_error")
+                              or f'CLI 未确认成功（退出码 {run.get("exit_code")}）')
                     answer += f"\n\n{label}失败：{reason}。可手动 @ Agent 继续。"
                 elif not automatic and run["agent"] == "agy" and run.get("permission_denied"):
                     answer = "agy 有工具操作因权限被拒绝或跳过，本次验收未通过。\n\n" + answer
@@ -622,6 +748,8 @@ class Worker:
                                            else f"{label}未完成，详情已写入正文「对话记录」。")
                 elif run["target_status"] == "待我验收":
                     run["reply_notice"] = "已将回复写入正文「对话记录」。"
+                elif startup_failed:
+                    run["reply_notice"] = "Agent 启动失败，诊断信息已写入正文「对话记录」。"
                 else:
                     run["reply_notice"] = "已将结果写入正文「对话记录」，需要你确认后再继续。"
         run.update(phase="delivering", sent_chunks=run.get("sent_chunks", {}))
@@ -782,12 +910,13 @@ class Worker:
             self.deliver(run)
         except Exception as error:
             failed_at = now()
+            stage = "核对对话记录回写" if isinstance(error, TimelineReconcilePending) else "结果待回写"
             run.update(
                 delivery_error=f"{type(error).__name__}: {error}",
                 delivery_first_failed_at=run.get("delivery_first_failed_at") or failed_at,
                 delivery_failed_at=failed_at,
                 delivery_attempts=run.get("delivery_attempts", 0) + 1,
-                delivery_retry_stage="结果待回写",
+                delivery_retry_stage=stage,
             )
             self.store.put(run)
             log.error("交付 %s 暂未完成，只暂停该任务：%s", run["id"], run["delivery_error"])
@@ -984,7 +1113,8 @@ class Worker:
 
     def ensure_user_timeline_entry(self, run, section_id):
         if run.get("automatic"):
-            return
+            return False
+        wrote = False
         for trigger in run_triggers(run):
             key = f"timeline-user:{run['page_id']}:{trigger['id']}"
             operation = self.store.metadata(key) or {}
@@ -997,8 +1127,37 @@ class Worker:
                 section_id, "用户", meta, text, operation,
                 lambda key=key, operation=operation: self.store.save_metadata(key, operation),
             )
+            wrote = True
+        return wrote
+
+    def handoff_timeline_uncertain(self, run):
+        reason = run["timeline_uncertain"]
+        if updates_issue_status(run):
+            page = self.notion.page(run["page_id"])
+            if (not page.get("archived") and not page.get("in_trash")
+                    and value(page, "最近运行 ID") == run["id"]
+                    and self.route_matches(page, run)
+                    and value(page, "状态") in ("执行中", "需处理")):
+                summary = f"对话记录回写结果未确认，已转人工处理：{reason}"
+                self.notion.update(run["page_id"], status="需处理", summary=summary)
+                run["target_status"] = "需处理"
+        run.update(
+            phase="hold",
+            delivery_error=f"TimelineWriteUncertain: {reason}",
+        )
+        self.store.put(run, stats=self.execution_stats(run))
+        log.error("运行 %s 对话记录回写结果不明确，已转人工处理：%s", run["id"], reason)
+
+    def _ensure_timeline_section(self, page_id, operation, persist):
+        fn = self.notion.ensure_timeline_section
+        if "operation" in inspect.signature(fn).parameters:
+            return fn(page_id, operation=operation, persist=persist)
+        return fn(page_id)
 
     def deliver_timeline(self, run):
+        if run.get("timeline_uncertain"):
+            self.handoff_timeline_uncertain(run)
+            return
         claim = run.get("comment_operations", {}).get("claim")
         if claim is not None:
             if not claim.get("comment_id"):
@@ -1008,12 +1167,21 @@ class Worker:
                 run["discussion_id"] = claim["remote_discussion_id"]
         operation = run.setdefault("timeline_delivery", {})
         if not operation.get("written"):
-            section_id = self.notion.ensure_timeline_section(run["page_id"])
-            self.ensure_user_timeline_entry(run, section_id)
-            self.notion.append_timeline_entry(
-                section_id, run["agent"], run["timeline_meta"], run["timeline_answer"],
-                operation, lambda: self.store.put(run),
-            )
+            try:
+                persist = lambda: self.store.put(run)
+                section_id = self._ensure_timeline_section(run["page_id"], operation, persist)
+                if self.ensure_user_timeline_entry(run, section_id):
+                    section_id = self._ensure_timeline_section(run["page_id"], operation, persist)
+                self.notion.append_timeline_entry(
+                    section_id, run["agent"], run["timeline_meta"], run["timeline_answer"],
+                    operation, persist,
+                )
+            except TimelineWriteUncertain as error:
+                run["timeline_uncertain"] = str(error)
+                run["delivery_error"] = f"{type(error).__name__}: {error}"
+                self.store.put(run)
+                self.handoff_timeline_uncertain(run)
+                return
         if self.config.comments and run.get("reply_notice"):
             discussion_id = run.get("discussion_id")
             _, discussion_id = self.conversation_message(run, "reply-notice", run["reply_notice"], discussion_id)

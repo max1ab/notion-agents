@@ -98,8 +98,22 @@ def format_delivery_retry_summary(run, current_time):
     return " · ".join(parts)
 
 
+def startup_error_summary(run, *, max_chars=200):
+    if run.get("target_status") != "需处理" or run.get("session_id"):
+        return ""
+    diagnostic = run.get("startup_diagnostic")
+    if isinstance(diagnostic, str) and diagnostic.strip():
+        return diagnostic.strip()[:max_chars]
+    return ""
+
+
 def format_final_summary(run, delivered_at=None):
-    base = "已完成，等你验收" if run.get("target_status") == "待我验收" else "任务需要你处理，请查看回复"
+    if run.get("target_status") == "待我验收":
+        base = "已完成，等你验收"
+    elif startup_error := startup_error_summary(run):
+        base = f"启动失败：{startup_error}"
+    else:
+        base = "任务需要你处理，请查看回复"
     facts = []
     if fact := claim_wait_fact(run):
         facts.append(fact)

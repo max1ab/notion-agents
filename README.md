@@ -192,15 +192,32 @@ Run `doctor`, add `agy` to the board's assignee options and the optional executi
 
 Add the optional `禁用记忆` checkbox to your board. The worker reads it when starting a new process for a task, follow-up, or handoff. Existing session history stays visible when resuming a conversation.
 
+Configure `disable_memory_args` per agent in each machine's `config.toml`. Normal tasks use `args`. When `禁用记忆` is checked, the worker appends `disable_memory_args` in order after `args` without hardcoding CLI switches or guessing MCP server names. If `disable_memory_args` is missing or empty, the worker declines the card or comment with an explicit message instead of silently running with memory enabled.
+
+```toml
+[agents.Codex]
+args = ["--sandbox", "workspace-write"]
+# Add "-c", "mcp_servers.<name>.enabled=false" only for standalone MCP servers registered on this machine.
+disable_memory_args = ["--disable", "plugins", "--disable", "hooks", "--disable", "memories"]
+
+[agents."Claude Code"]
+args = ["--permission-mode", "dontAsk"]
+disable_memory_args = ["--safe-mode"]
+```
+
 | Agent | Behavior when checked |
 | --- | --- |
-| Codex | Adds `--disable plugins --disable hooks --disable memories`. List standalone memory MCP servers in `memory_mcp_servers` under `[agents.Codex]` to disable them individually. |
-| Claude Code | Adds `--safe-mode`. In the tested version this also disables custom plugins, hooks, MCP, skills, and CLAUDE.md. Local terminal permissions still apply. |
-| agy | The worker declines the task and explains that this setting is unsupported. |
+| Codex | Appends `agents.Codex.disable_memory_args` in order. Use `codex --disable plugins mcp list` under the service account to check whether standalone memory MCP servers exist on this machine; plugin-provided MCP servers stop when `--disable plugins` is set. Passing `mcp_servers.<name>.enabled=false` for an unregistered server makes Codex exit with `invalid transport`. |
+| Claude Code | Appends `agents."Claude Code".disable_memory_args` in order (typically `["--safe-mode"]`, which also disables custom plugins, hooks, MCP, skills, and `CLAUDE.md` while keeping local terminal permissions). |
+| agy | The worker declines the task and explains that per-issue memory disabling is unsupported (`disable_memory_args` is not accepted under `[agents.agy]`). |
 
-For example, `memory_mcp_servers = ["hindsight", "openviking"]` adds `-c mcp_servers.hindsight.enabled=false` and `-c mcp_servers.openviking.enabled=false`. Use `codex --disable plugins mcp list` under the service account to identify the standalone servers on each machine.
+**Migrating from `memory_mcp_servers`**: The dedicated `memory_mcp_servers` key has been removed and `config.toml` loading fails with a migration hint if it is still present. Remove `memory_mcp_servers` from `[agents.Codex]` and configure `disable_memory_args` explicitly:
 
-After changing the schema, run `doctor` and restart the idle worker. Test the same session with the checkbox off, on, and off again. Compare launch arguments and memory service activity.
+- If memory is provided only through plugins/hooks (no standalone memory MCP in `codex --disable plugins mcp list`): set `disable_memory_args = ["--disable", "plugins", "--disable", "hooks", "--disable", "memories"]`.
+- If standalone memory MCP servers (for example `hindsight`) are registered in the machine's Codex config: append `"-c", "mcp_servers.hindsight.enabled=false"` to the same `disable_memory_args` array.
+- Add `disable_memory_args = ["--safe-mode"]` under `[agents."Claude Code"]` if you use `禁用记忆` with Claude Code.
+
+After changing `config.toml` or the schema, run `doctor` and restart the idle worker. Test the same session with the checkbox off, on, and off again. Compare launch arguments and memory service activity.
 
 ## Progress and timing
 

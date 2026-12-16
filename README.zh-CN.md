@@ -166,18 +166,42 @@ HTTPS_PROXY = "socks5://127.0.0.1:7890"
 
 ## 按 Issue 禁用 Agent 记忆
 
-任务看板支持可选复选框 `禁用记忆`。旧看板缺少字段或卡片未勾选时，Agent 使用原启动参数。每次派单、评论续聊或转派都会读取本次卡片快照。勾选只作用于即将启动的进程；续聊沿用原会话，之前进入历史的内容仍然可见。
+任务看板支持可选复选框 `禁用记忆`。旧看板缺少字段或卡片未勾选时，Agent 沿用原 `args` 启动参数。每次派单、评论续聊或转派都会读取本次卡片快照。勾选只作用于即将启动的进程；续聊沿用原会话，之前进入历史的内容仍然可见。
 
-- Codex 追加 `--disable plugins --disable hooks --disable memories`。独立注册的记忆 MCP 还要在各机 `config.toml` 的 `[agents.Codex]` 中列出。例如 Linux 上的 `memory_mcp_servers = ["hindsight", "openviking"]` 会分别追加 `-c mcp_servers.hindsight.enabled=false` 和 `-c mcp_servers.openviking.enabled=false`。只填写本机已配置的独立服务名，插件提供的 MCP 随插件关闭。名单留空时只关闭三个功能开关。
-- Claude Code 追加 `--safe-mode`。本机核对的 2.1.308 会同时关闭内建自动记忆、自定义插件、Hook、MCP、技能和 CLAUDE.md。内建终端仍遵循该机原有的工具权限。
-- agy 暂无本调度器支持的等效开关。勾选 `禁用记忆` 的卡片会收到无法用 agy 接单的原因。
+勾选 `禁用记忆` 时附加的参数统一在各执行机的 `config.toml` 中按 Agent 配置为 `disable_memory_args`，调度器按列表顺序追加到 `args` 之后，不再硬编码开关或自动猜测 MCP 名称。缺少有效 `disable_memory_args` 配置（未配置或为空数组）时，调度器会明确拒绝接单并提示补齐配置，避免静默启用记忆。
+
+```toml
+[agents.Codex]
+args = ["--sandbox", "workspace-write"]
+# 仅在插件/Hook 提供记忆时，关闭三个开关即可；如本机另有独立注册的记忆 MCP，
+# 在同一列表中显式追加 "-c", "mcp_servers.<服务名>.enabled=false"。
+disable_memory_args = ["--disable", "plugins", "--disable", "hooks", "--disable", "memories"]
+
+[agents."Claude Code"]
+args = ["--permission-mode", "dontAsk"]
+disable_memory_args = ["--safe-mode"]
+```
+
+- **Codex**：按顺序追加 `[agents.Codex]` 中的 `disable_memory_args`。请在本机服务账号下用 `codex --disable plugins mcp list` 核对是否存在独立注册的记忆 MCP：插件提供的 MCP 会随 `--disable plugins` 关闭，不要再为未独立注册的服务名传入 `mcp_servers.<name>.enabled=false`（否则 Codex 会报 `invalid transport` 退出）；确有独立注册服务时，在同一 `disable_memory_args` 数组中显式追加 `"-c", "mcp_servers.<服务名>.enabled=false"`。
+- **Claude Code**：按顺序追加 `[agents."Claude Code"]` 中的 `disable_memory_args`（通常为 `["--safe-mode"]`；本机核对版本会同时关闭内建自动记忆、自定义插件、Hook、MCP、技能和 `CLAUDE.md`，内建终端仍遵循该机原有的工具权限）。
+- **agy**：暂无本调度器支持的等效开关（配置中也不接受 `disable_memory_args`）。勾选 `禁用记忆` 的卡片会收到无法用 agy 接单的原因。
+
+**从 `memory_mcp_servers` 迁移**
+
+原 `[agents.Codex]` 下的专用字段 `memory_mcp_servers` 已移除；若 `config.toml` 仍保留该字段，加载配置和 `doctor` 会直接报错并提示迁移。迁移步骤：
+
+1. 删除 `[agents.Codex]` 中的 `memory_mcp_servers`。
+2. 在各机服务账号下执行 `codex --disable plugins mcp list`：
+   - 若无独立记忆 MCP（记忆仅由插件或 Hook 提供）：配置 `disable_memory_args = ["--disable", "plugins", "--disable", "hooks", "--disable", "memories"]`。
+   - 若存在独立注册的记忆 MCP（例如 `hindsight`、`openviking`）：在同一数组中显式追加对应的 `"-c", "mcp_servers.<服务名>.enabled=false"`。
+3. 如该机需对 Claude Code 使用 `禁用记忆`，在 `[agents."Claude Code"]` 中补充 `disable_memory_args = ["--safe-mode"]`。
 
 **Review 通过后上线**
 
-1. 等各执行机当前任务结束，部署已审阅代码。在各机服务账号下用 `codex --disable plugins mcp list` 核对独立记忆服务名，并填写本机配置。
-2. 在任务看板新建名为 `禁用记忆` 的 Checkbox 属性，模板默认留空。运行 `python3 -m notion_agent doctor` 检查看板和 CLI。
+1. 等各执行机当前任务结束，部署已审阅代码，并按上方迁移步骤更新各机 `config.toml`。
+2. 在任务看板新建名为 `禁用记忆` 的 Checkbox 属性，模板默认留空。运行 `python3 -m notion_agent doctor` 检查看板、CLI 和各 Agent 的 `disable_memory_args`。
 3. 在空闲时重启服务。Linux 用 `systemctl --user restart notion-agent`，macOS 用 `launchctl kickstart -k gui/$(id -u)/top.mclab.notion-agent`。
-4. 用测试卡做一次未勾选派单，然后勾选并在评论 @ 原 Agent。检查同一会话的两次启动参数，让 Agent 通过终端运行 `ntn --version`。在 Linux 对照未勾选时的 Hindsight Hook 调用记录，确认勾选轮次无调用、两个记忆 MCP 均未启动。取消勾选后再续聊，确认恢复正常配置。
+4. 用测试卡做一次未勾选派单，然后勾选并在评论 @ 原 Agent。检查同一会话的两次启动参数，并对照记忆插件/Hook 或独立记忆 MCP 的活动记录，确认勾选轮次记忆已隔离；取消勾选后再续聊，确认恢复正常配置。
 
 ## 同卡 Agent 转派
 

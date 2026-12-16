@@ -48,23 +48,70 @@ def task_instructions(run_dir):
     return instructions
 
 
+def disable_memory_args_for(agent_name, settings):
+    if agent_name == "agy":
+        raise ValueError("agy 暂不支持按任务禁用记忆")
+    raw = settings.get("disable_memory_args")
+    if (not isinstance(raw, list) or not raw
+            or not all(isinstance(item, str) and item.strip() and "\0" not in item for item in raw)):
+        section = f'[agents."{agent_name}"]' if " " in agent_name else f"[agents.{agent_name}]"
+        raise ValueError(
+            f"{agent_name} 未配置有效的 disable_memory_args，无法按任务禁用记忆；"
+            f"请在 config.toml 的 {section} 中显式配置禁用记忆参数"
+        )
+    return list(raw)
+
+
+def codex_app_server_args(args, *, source_label="agents.Codex.args"):
+    server_args = []
+    options = iter(args)
+    for option in options:
+        if option in ("-c", "--config", "--enable", "--disable"):
+            try:
+                value = next(options)
+            except StopIteration:
+                raise ValueError(f"Codex 参数 {option} 缺少值；请核对 {source_label}") from None
+            server_args.extend((option, value))
+        elif option.startswith(("-c=", "--config=", "--enable=", "--disable=")):
+            flag, value = option.split("=", 1)
+            if not value:
+                raise ValueError(f"Codex 参数 {flag} 缺少值；请核对 {source_label}")
+            server_args.extend((flag, value))
+        elif option in ("--sandbox", "-s", "--model", "-m"):
+            try:
+                value = next(options)
+            except StopIteration:
+                raise ValueError(f"Codex 参数 {option} 缺少值；请核对 {source_label}") from None
+            key = "sandbox_mode" if option in ("--sandbox", "-s") else "model"
+            server_args.extend(("-c", key + "=" + json.dumps(value)))
+        elif option.startswith(("--sandbox=", "-s=", "--model=", "-m=")):
+            flag, selected = option.split("=", 1)
+            if not selected:
+                raise ValueError(f"Codex 参数 {flag} 缺少值；请核对 {source_label}")
+            key = "sandbox_mode" if flag in ("--sandbox", "-s") else "model"
+            server_args.extend(("-c", key + "=" + json.dumps(selected)))
+        elif option == "--strict-config":
+            server_args.append(option)
+        else:
+            raise ValueError(f"Codex App Server 不支持配置参数 {option}；请核对 {source_label}")
+    return server_args
+
+
 def command(agent_name, settings, run_dir, session_id=None, *, disable_memory=False):
     if agent_name == "agy":
+        if disable_memory:
+            raise ValueError("agy 暂不支持按任务禁用记忆")
         return agy.command(settings, session_id)
     args = list(settings.get("args", []))
+    if disable_memory:
+        args.extend(disable_memory_args_for(agent_name, settings))
     instructions = task_instructions(run_dir)
     if agent_name == "Codex":
-        if disable_memory:
-            args.extend(["--disable", "plugins", "--disable", "hooks", "--disable", "memories"])
-            for name in settings.get("memory_mcp_servers", []):
-                args.extend(["-c", f"mcp_servers.{name}.enabled=false"])
         if instructions.strip():
             args.extend(["-c", "developer_instructions=" + json.dumps(instructions, ensure_ascii=False)])
         # exec-level options (including --sandbox) precede the resume subcommand.
         resume = ["resume", session_id] if session_id else []
         return [settings["command"], "exec", *args, *resume, "--skip-git-repo-check", "--json", "-o", str(run_dir / "last-message.txt"), "-"]
-    if disable_memory:
-        args.append("--safe-mode")
     if instructions.strip():
         args.extend(["--append-system-prompt", instructions])
     resume = ["--resume", session_id] if session_id else []
@@ -72,30 +119,23 @@ def command(agent_name, settings, run_dir, session_id=None, *, disable_memory=Fa
 
 
 def live_command(agent, settings, run_dir, resume, disable_memory):
-    argv = command(agent, settings, run_dir, resume, disable_memory=disable_memory)
     if agent == "Claude Code":
+        argv = command(agent, settings, run_dir, resume, disable_memory=disable_memory)
         return [*argv, "--input-format", "stream-json", "--replay-user-messages"]
     if agent == "agy":
+        if disable_memory:
+            raise ValueError("agy 暂不支持按任务禁用记忆")
         return agy.acp_command(settings)
-    args = argv[2:argv.index("--skip-git-repo-check")]
-    if resume:
-        args = args[:-2]
-    server_args = []
-    options = iter(args)
-    for option in options:
-        if option in ("-c", "--config", "--enable", "--disable"):
-            server_args.extend((option, next(options)))
-        elif option in ("--sandbox", "-s", "--model", "-m"):
-            key = "sandbox_mode" if option in ("--sandbox", "-s") else "model"
-            server_args.extend(("-c", key + "=" + json.dumps(next(options))))
-        elif option.startswith(("--sandbox=", "--model=")):
-            key, selected = option[2:].split("=", 1)
-            server_args.extend(("-c", ("sandbox_mode" if key == "sandbox" else key) + "=" + json.dumps(selected)))
-        elif option == "--strict-config":
-            server_args.append(option)
-        else:
-            raise ValueError(f"Codex App Server 不支持配置参数 {option}；请核对 agents.Codex.args")
-    return [argv[0], "app-server", "--listen", "stdio://", *server_args]
+    server_args = codex_app_server_args(list(settings.get("args", [])), source_label="agents.Codex.args")
+    if disable_memory:
+        server_args.extend(codex_app_server_args(
+            disable_memory_args_for(agent, settings),
+            source_label="agents.Codex.disable_memory_args",
+        ))
+    instructions = task_instructions(run_dir)
+    if instructions.strip():
+        server_args.extend(["-c", "developer_instructions=" + json.dumps(instructions, ensure_ascii=False)])
+    return [settings["command"], "app-server", "--listen", "stdio://", *server_args]
 
 
 def child_environment(config, agent=None, settings=None):
@@ -243,5 +283,6 @@ async def execute(config, run, store, *, register_turn=None):
             last = run_dir / "last-message.txt"
             if run["agent"] == "Codex" and last.exists():
                 run["answer"] = last.read_text()
+            stderr.flush()
             store.put(run)
     return run

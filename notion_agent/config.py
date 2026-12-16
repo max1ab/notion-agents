@@ -2,7 +2,6 @@ from __future__ import annotations
 
 import json
 import os
-import re
 import shlex
 import shutil
 import socket
@@ -22,6 +21,8 @@ def validate_agy(agent):
         raise ValueError("agy enabled 必须为布尔值")
     if "args" in agent:
         raise ValueError("agy 不支持自定义 args，请使用 permissions 配置权限规则")
+    if "disable_memory_args" in agent:
+        raise ValueError("agy 不支持自定义 disable_memory_args，暂不支持按任务禁用记忆")
     permissions = agent.get("permissions", {})
     if not isinstance(permissions, dict) or not all(
             kind in {"allow", "ask", "deny"} and isinstance(rules, list)
@@ -114,15 +115,32 @@ def load(path: Path) -> Config:
             raise ValueError(f"{name} command 必须是绝对路径")
         if "live_steer" in agent and not isinstance(agent["live_steer"], bool):
             raise ValueError(f"{name} live_steer 必须为布尔值")
+        if "memory_mcp_servers" in agent:
+            section = f'[agents."{name}"]' if " " in name else f"[agents.{name}]"
+            raise ValueError(
+                f"{name} 的 memory_mcp_servers 已移除；请在 {section} 中改用 disable_memory_args "
+                '显式配置禁用记忆参数（例如 ["--disable", "plugins", "--disable", "hooks", "--disable", "memories", '
+                '"-c", "mcp_servers.<服务名>.enabled=false"]）'
+            )
         if name == "agy":
             validate_agy(agent)
             if "acp_model" in agent and (not isinstance(agent["acp_model"], str) or not agent["acp_model"].strip()):
                 raise ValueError("agy acp_model 必须是非空字符串")
-        if name == "Codex":
-            servers = agent.get("memory_mcp_servers", [])
-            if not isinstance(servers, list) or not all(
-                    isinstance(server, str) and re.fullmatch(r"[A-Za-z0-9_-]+", server) for server in servers):
-                raise ValueError("Codex memory_mcp_servers 必须为 MCP 服务名数组（字母、数字、下划线或连字符）")
+        else:
+            if "args" in agent:
+                raw_args = agent["args"]
+                if not isinstance(raw_args, list) or not all(
+                        isinstance(item, str) and "\0" not in item for item in raw_args):
+                    raise ValueError(f"{name} args 必须为字符串数组")
+            if "disable_memory_args" in agent:
+                disable_args = agent["disable_memory_args"]
+                if (not isinstance(disable_args, list) or not disable_args
+                        or not all(isinstance(item, str) and item.strip() and "\0" not in item
+                                   for item in disable_args)):
+                    raise ValueError(
+                        f"{name} disable_memory_args 必须为非空字符串数组；"
+                        "若暂不启用按任务禁用记忆请删除该字段，避免静默启用记忆"
+                    )
     projects = data.get("projects", {})
     for project in projects.values():
         project["path"] = str(local(project["path"]))

@@ -1,9 +1,10 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import json
 from contextlib import closing
-from datetime import datetime
+from datetime import datetime, timedelta, timezone
 import http.client
 from pathlib import Path
 from threading import Lock
@@ -38,6 +39,10 @@ class TimelineWriteUncertain(NotionError):
     """An attempted page-body timeline write cannot yet be reconciled; never append blindly."""
 
 
+class TimelineReconcilePending(NotionError):
+    """A timed-out/ambiguous timeline write is waiting for bounded backoff read-back verification."""
+
+
 class ExecutionWriteUncertain(NotionError):
     """A record create may have succeeded; reconcile before attempting another."""
 
@@ -49,10 +54,16 @@ READ_TIMEOUT_SECONDS = 15
 WRITE_TIMEOUT_SECONDS = 30
 READ_RETRY_DELAYS = (0.5, 1.5)
 READ_TIMEOUT_RETRIES = 1
+TIMELINE_RECONCILE_DELAYS = (15, 30, 60)
+TIMELINE_MAX_WRITE_ATTEMPTS = 2
 
 
 def monotonic():
     return time.monotonic()
+
+
+def utc_now():
+    return datetime.now(timezone.utc)
 
 
 def is_retryable_read(method, path):
@@ -96,6 +107,69 @@ def same_timeline_block(actual, expected):
         and all(data.get(key) == target[key] for key in ("is_toggleable", "color", "checked", "language", "table_width")
                 if key in target)
     )
+
+
+def _remember_block_edited(client, block):
+    if not isinstance(block, dict) or not block.get("id"):
+        return
+    if edited := block.get("last_edited_time"):
+        cache = getattr(client, "_block_edited_times", None)
+        if cache is None:
+            cache = client._block_edited_times = {}
+        cache[block["id"]] = edited
+
+
+def _forget_block_edited(client, block_id):
+    cache = getattr(client, "_block_edited_times", None)
+    if cache is not None:
+        cache.pop(block_id, None)
+
+
+def _timeline_entry_fingerprint(author, meta, text):
+    return hashlib.sha256(json.dumps([author, meta, text], ensure_ascii=False).encode("utf-8")).hexdigest()
+
+
+def _clear_timeline_attempt(operation):
+    for key in (
+        "entry_baseline",
+        "entry_baseline_all",
+        "entry_section_id",
+        "entry_fingerprint",
+        "section_last_edited_time",
+        "entry_reconcile",
+    ):
+        operation.pop(key, None)
+
+
+def _ensure_reconcile_due(state, label):
+    next_at = state.get("next_check_at")
+    if not next_at:
+        return
+    try:
+        due = datetime.fromisoformat(next_at)
+    except ValueError:
+        return
+    remaining = (due - utc_now()).total_seconds()
+    if remaining > 0:
+        seconds = max(1, int(remaining + 0.999))
+        raise TimelineReconcilePending(f"{label}等待退避核对（剩余约 {seconds} 秒）")
+
+
+def _advance_empty_reconcile(state, persist, label):
+    checks = int(state.get("reconcile_checks", 0))
+    total = len(TIMELINE_RECONCILE_DELAYS)
+    if checks < total:
+        delay = TIMELINE_RECONCILE_DELAYS[checks]
+        state["reconcile_checks"] = checks + 1
+        state["next_check_at"] = (utc_now() + timedelta(seconds=delay)).isoformat()
+        persist()
+        raise TimelineReconcilePending(f"{label}第 {checks + 1}/{total} 次核对未见远端写入，{delay} 秒后复核")
+    attempts = int(state.get("write_attempts", 1))
+    if attempts >= TIMELINE_MAX_WRITE_ATTEMPTS:
+        raise TimelineWriteUncertain(
+            f"{label}多次超时且经 {total} 次退避核对仍无法确认写入结果，已暂停自动补写，请人工核对"
+        )
+    return attempts
 
 
 def value(page, name):
@@ -555,16 +629,37 @@ class Notion:
     def body_with_images(self, page_id, *, start_index=1, source="body"):
         return _read_body(self, page_id, allow_images=True, start_index=start_index, source=source)
 
-    def append_blocks(self, parent_id, blocks, *, resume=False):
+    def append_blocks(self, parent_id, blocks, *, resume=False, operation=None, persist=None):
+        body_state = None
+        retry_attempts = 0
+        if resume and operation is not None and persist is not None:
+            candidate_state = operation.get("body_attempt")
+            if isinstance(candidate_state, dict) and candidate_state.get("parent_id") == parent_id:
+                body_state = candidate_state
+                _ensure_reconcile_due(body_state, "回复正文区块写入")
         existing = list(self.children(parent_id)) if resume else []
         if len(existing) > len(blocks) or any(
             not same_timeline_block(actual, expected) for actual, expected in zip(existing, blocks)
         ):
             raise TimelineWriteUncertain("回复区块与待写入内容不一致，请人工核对")
+        if body_state is not None:
+            baseline_len = int(body_state.get("baseline_len", 0))
+            target_len = int(body_state.get("target_len", baseline_len))
+            if len(existing) >= target_len:
+                operation.pop("body_attempt", None)
+                persist()
+            elif len(existing) > baseline_len:
+                raise TimelineWriteUncertain("回复正文批次仅部分写入，无法确认结果，请人工核对")
+            elif len(existing) < baseline_len:
+                raise TimelineWriteUncertain("回复正文已有区块减少，无法确认结果，请人工核对")
+            else:
+                retry_attempts = _advance_empty_reconcile(body_state, persist, "回复正文区块写入") + 1
+                operation.pop("body_attempt", None)
+                persist()
         for actual, expected in zip(existing, blocks):
             sub = expected.get("_children") or expected[expected["type"]].get("children")
             if sub:
-                self.append_blocks(actual["id"], sub, resume=True)
+                self.append_blocks(actual["id"], sub, resume=True, operation=operation, persist=persist)
 
         created_ids = [block["id"] for block in existing]
         for start in range(len(existing), len(blocks), 50):
@@ -583,14 +678,36 @@ class Notion:
                 else:
                     deferred.append(sub)
                 payload.append(clean)
-            result = self.request("PATCH", f"blocks/{parent_id}/children", {"children": payload})
+            if operation is not None and persist is not None:
+                attempts_for_batch = retry_attempts if (start == len(existing) and retry_attempts) else 1
+                operation["body_attempt"] = {
+                    "parent_id": parent_id,
+                    "baseline_len": start,
+                    "target_len": start + len(chunk),
+                    "write_attempts": attempts_for_batch,
+                    "reconcile_checks": 0,
+                    "next_check_at": None,
+                }
+                persist()
+            _forget_block_edited(self, parent_id)
+            try:
+                result = self.request("PATCH", f"blocks/{parent_id}/children", {"children": payload})
+            except NotionRequestRejected:
+                if operation is not None and persist is not None:
+                    operation.pop("body_attempt", None)
+                    persist()
+                raise
+            if operation is not None and persist is not None:
+                operation.pop("body_attempt", None)
+                persist()
             added = result["results"]
             if len(added) != len(chunk):
                 raise TimelineWriteUncertain("Notion 返回的区块数与请求不一致")
             for blk, sub in zip(added, deferred):
+                _remember_block_edited(self, blk)
                 created_ids.append(blk["id"])
                 if sub:
-                    self.append_blocks(blk["id"], sub)
+                    self.append_blocks(blk["id"], sub, operation=operation, persist=persist)
         return created_ids
 
     def timeline_author_id(self):
@@ -604,11 +721,42 @@ class Notion:
                 and text_of(data.get("rich_text", [])) == TIMELINE_SECTION_TITLE
                 and block.get("created_by", {}).get("id") == self.timeline_author_id())
 
-    def ensure_timeline_section(self, page_id):
-        for block in self.children(page_id):
-            if self.is_timeline_section(block):
-                return block["id"]
+    def ensure_timeline_section(self, page_id, *, operation=None, persist=None):
+        section_state = None
+        if operation is not None and persist is not None:
+            candidate_state = operation.get("section_attempt")
+            if isinstance(candidate_state, dict):
+                section_state = candidate_state
+                _ensure_reconcile_due(section_state, "「对话记录」折叠区创建")
+        sections = [block for block in self.children(page_id) if self.is_timeline_section(block)]
+        if len(sections) > 1:
+            raise TimelineWriteUncertain("任务页存在多个「对话记录」折叠区，请人工核对")
+        if sections:
+            _remember_block_edited(self, sections[0])
+            if operation is not None and operation.pop("section_attempt", None) is not None and persist is not None:
+                persist()
+            return sections[0]["id"]
         self.timeline_author_id()
+        if operation is not None and persist is not None:
+            prev_attempts = (
+                _advance_empty_reconcile(section_state, persist, "「对话记录」折叠区创建")
+                if section_state is not None else 0
+            )
+            operation["section_attempt"] = {
+                "write_attempts": prev_attempts + 1,
+                "reconcile_checks": 0,
+                "next_check_at": None,
+            }
+            persist()
+            try:
+                section_id = self.append_blocks(page_id, [heading_block(2, TIMELINE_SECTION_TITLE, toggleable=True)])[0]
+            except NotionRequestRejected:
+                operation.pop("section_attempt", None)
+                persist()
+                raise
+            operation.pop("section_attempt", None)
+            persist()
+            return section_id
         return self.append_blocks(page_id, [heading_block(2, TIMELINE_SECTION_TITLE, toggleable=True)])[0]
 
     def append_timeline_entry(self, section_id, author, meta, text, operation, persist):
@@ -616,35 +764,98 @@ class Notion:
             return
         entry = timeline_entry_block(author, meta, text)
         contents = entry.pop("_children")
+        fingerprint = _timeline_entry_fingerprint(author, meta, text)
         # Create the heading and metadata together so a lost receipt can be matched remotely.
         if "entry_id" not in operation:
-            candidates = [block for block in self.children(section_id)
-                          if same_timeline_block(block, entry)
-                          and block.get("created_by", {}).get("id") == self.timeline_author_id()]
             if "entry_baseline" in operation:
-                matches = []
-                for block in candidates:
-                    if block["id"] not in operation["entry_baseline"]:
-                        first = next(self.children(block["id"]), None)
-                        if first and same_timeline_block(first, contents[0]):
-                            matches.append(block["id"])
-                if len(matches) != 1:
-                    raise TimelineWriteUncertain("回复折叠块未能唯一确认，请人工核对")
-                entry_id = matches[0]
-            else:
-                operation["entry_baseline"] = [block["id"] for block in candidates]
+                reconcile_state = operation.setdefault("entry_reconcile", {
+                    "write_attempts": 1,
+                    "reconcile_checks": 0,
+                    "next_check_at": None,
+                })
+                _ensure_reconcile_due(reconcile_state, "对话记录回复块创建")
+            author_id = self.timeline_author_id()
+            current_children = list(self.children(section_id))
+            entry_id = None
+            prev_attempts = 0
+            if "entry_baseline" in operation:
+                if operation.get("entry_section_id") and operation["entry_section_id"] != section_id:
+                    raise TimelineWriteUncertain("对话记录折叠区发生变化，请人工核对")
+                if operation.get("entry_fingerprint") and operation["entry_fingerprint"] != fingerprint:
+                    raise TimelineWriteUncertain("待回写对话记录内容发生变化，请人工核对")
+                baseline_set = set(operation["entry_baseline"])
+                if operation.get("entry_baseline_all"):
+                    observed = current_children
+                else:
+                    # Legacy receipt recorded only matching heading_4 blocks.
+                    observed = [block for block in current_children
+                                if same_timeline_block(block, entry)
+                                and block.get("created_by", {}).get("id") == author_id]
+                observed_ids = {block["id"] for block in observed}
+                missing_baseline = baseline_set - observed_ids
+                new_blocks = [block for block in observed if block["id"] not in baseline_set]
+                if not new_blocks:
+                    # Remote empty on read-back: first rule out mutation, then wait through bounded backoff.
+                    if missing_baseline:
+                        raise TimelineWriteUncertain("对话记录原有区块发生变化，无法确认上次写入结果，请人工核对")
+                    prev_edited = operation.get("section_last_edited_time")
+                    curr_edited = getattr(self, "_block_edited_times", {}).get(section_id)
+                    if prev_edited and curr_edited and curr_edited != prev_edited:
+                        raise TimelineWriteUncertain("对话记录折叠区在写入异常后发生变化，但未找到对应回复块，请人工核对")
+                    reconcile_state = operation.setdefault("entry_reconcile", {
+                        "write_attempts": 1,
+                        "reconcile_checks": 0,
+                        "next_check_at": None,
+                    })
+                    prev_attempts = _advance_empty_reconcile(reconcile_state, persist, "对话记录回复块创建")
+                    # Confirmed not applied after full bounded backoff: clear stale baseline for one safe retry.
+                    _clear_timeline_attempt(operation)
+                    persist()
+                else:
+                    matches = []
+                    other_blocks = []
+                    for block in new_blocks:
+                        if (same_timeline_block(block, entry)
+                                and block.get("created_by", {}).get("id") == author_id):
+                            first = next(self.children(block["id"]), None)
+                            if first and same_timeline_block(first, contents[0]):
+                                matches.append(block["id"])
+                                continue
+                        other_blocks.append(block)
+                    if len(matches) == 1 and not any(
+                            b.get("created_by", {}).get("id") == author_id for b in other_blocks):
+                        # Case 2 (applied, receipt lost or delayed-visible): reuse the confirmed remote toggle.
+                        entry_id = matches[0]
+                    elif len(matches) > 1:
+                        raise TimelineWriteUncertain("检测到多条匹配的回复折叠块，请人工核对")
+                    else:
+                        raise TimelineWriteUncertain("对话记录存在未确认的新增区块，无法确认上次写入结果，请人工核对")
+            if entry_id is None:
+                operation["entry_baseline"] = [block["id"] for block in current_children]
+                operation["entry_baseline_all"] = True
+                operation["entry_section_id"] = section_id
+                operation["entry_fingerprint"] = fingerprint
+                operation["entry_reconcile"] = {
+                    "write_attempts": prev_attempts + 1,
+                    "reconcile_checks": 0,
+                    "next_check_at": None,
+                }
+                if curr_edited := getattr(self, "_block_edited_times", {}).get(section_id):
+                    operation["section_last_edited_time"] = curr_edited
+                else:
+                    operation.pop("section_last_edited_time", None)
                 persist()
                 entry["heading_4"]["children"] = contents[:1]
                 try:
                     entry_id = self.append_blocks(section_id, [entry])[0]
                 except NotionRequestRejected:
-                    operation.pop("entry_baseline")
+                    _clear_timeline_attempt(operation)
                     persist()
                     raise
             operation["entry_id"] = entry_id
-            operation.pop("entry_baseline")
+            _clear_timeline_attempt(operation)
             persist()
-        self.append_blocks(operation["entry_id"], contents, resume=True)
+        self.append_blocks(operation["entry_id"], contents, resume=True, operation=operation, persist=persist)
         operation["written"] = True
         persist()
 
