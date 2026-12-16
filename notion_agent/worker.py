@@ -3,7 +3,6 @@ from __future__ import annotations
 import asyncio
 import copy
 import hashlib
-import inspect
 import json
 import logging
 import math
@@ -16,6 +15,7 @@ from pathlib import Path
 
 from . import agy, workspace
 from .config import AGENT_NAMES, load
+from .delivery import CLOSED_STATUSES, Delivery, is_closed_status
 from .images import ImageCache, ImageError, image_capability_error, image_label
 from .notion import (
     assignee,
@@ -26,8 +26,6 @@ from .notion import (
     text_of,
     NotionError,
     NotionRequestRejected,
-    TimelineReconcilePending,
-    TimelineWriteUncertain,
 )
 from .progress import (
     ProgressStream,
@@ -35,8 +33,6 @@ from .progress import (
     elapsed_seconds,
     format_claim_retry_summary,
     format_claim_summary,
-    format_delivery_retry_summary,
-    format_final_summary,
     format_running_progress_summary,
     parse_iso,
 )
@@ -54,7 +50,6 @@ from .store import run_triggers, updates_issue_status
 log = logging.getLogger(__name__)
 COMMENT_READ_BATCH_SIZE = 6
 TRANSIENT_BACKOFF_CAP_SECONDS = 60
-CLOSED_STATUSES = frozenset({"完成", "放弃"})
 
 
 def scan_retry_delay(poll_seconds, failures, error):
@@ -77,10 +72,6 @@ MANUAL = "未指定自动执行的 Agent"
 CLOSED = "任务已关闭（完成或放弃）"
 AGENT_ALIASES = {"codex": "Codex", "claude": "Claude Code", "claude code": "Claude Code", "agy": "agy"}
 AGENT_ALIAS_PATTERN = r"codex|claude(?:[ \t]+code)?|agy"
-
-
-def is_closed_status(page):
-    return value(page, "状态") in CLOSED_STATUSES
 
 
 def compute_reopen_cutoff(state, page, current_time):
@@ -429,10 +420,31 @@ class Worker:
         self.jobs = {}
         self.turns = {}
         self.progress_streams = {}
-        self.claim_notice_task = None
+        self.delivery = Delivery(
+            self,
+            now_fn=now,
+            format_timeline_time_fn=format_timeline_time,
+            is_process_alive_fn=lambda run: process_alive(run),
+        )
         self.image_cache = ImageCache(config.state_dir / "image-cache", store)
         self._in_flight_images = {}
         self._agy_image_cap_cache = {}
+
+    @property
+    def claim_notice_task(self):
+        return self.delivery.claim_notice_task
+
+    @claim_notice_task.setter
+    def claim_notice_task(self, value):
+        self.delivery.claim_notice_task = value
+
+    @property
+    def reply_notice_task(self):
+        return self.delivery.reply_notice_task
+
+    @reply_notice_task.setter
+    def reply_notice_task(self, value):
+        self.delivery.reply_notice_task = value
 
     def read_body_and_images(self, page_id, *, start_index=1, source="body"):
         reader = getattr(self.notion, "body_with_images", None)
@@ -907,61 +919,13 @@ class Worker:
         return None
 
     def sync_delivery_retry_summary(self, run, current_time=None):
-        if run.get("phase") != "delivering" or not updates_issue_status(run):
-            return
-        latest = self.store.latest_status_run(run["page_id"])
-        stored = self.store.get(run["id"])
-        if not latest or latest["id"] != run["id"] or not stored or stored.get("phase") != "delivering":
-            return
-        summary = format_delivery_retry_summary(run, current_time or now())
-        if not summary or summary == run.get("last_retry_summary"):
-            return
-        try:
-            page = self.notion.page(run["page_id"])
-            if (page.get("archived") or page.get("in_trash")
-                    or value(page, "最近运行 ID") != run["id"]
-                    or value(page, "状态") != "执行中"
-                    or not self.route_matches(page, run)):
-                return
-            if value(page, "运行摘要") != summary:
-                self.notion.update(run["page_id"], summary=summary)
-            run["last_retry_summary"] = summary
-            self.store.put(run)
-        except NotionError as error:
-            log.warning("回写重试摘要待重试：%s", error)
+        return self.delivery.sync_delivery_retry_summary(run, current_time)
 
     def try_deliver(self, run):
-        """The sealed result is already local; delivery failures stay with this issue."""
-        if process_alive(run):
-            log.warning("运行 %s 的进程尚未结束，暂不交付", run["id"])
-            return
-        try:
-            self.deliver(run)
-        except Exception as error:
-            failed_at = now()
-            stage = "核对对话记录回写" if isinstance(error, TimelineReconcilePending) else "结果待回写"
-            run.update(
-                delivery_error=f"{type(error).__name__}: {error}",
-                delivery_first_failed_at=run.get("delivery_first_failed_at") or failed_at,
-                delivery_failed_at=failed_at,
-                delivery_attempts=run.get("delivery_attempts", 0) + 1,
-                delivery_retry_stage=stage,
-            )
-            self.store.put(run)
-            log.error("交付 %s 暂未完成，只暂停该任务：%s", run["id"], run["delivery_error"])
-            self.sync_delivery_retry_summary(run, failed_at)
-        self.flush_stats(run)
+        return self.delivery.try_deliver(run)
 
-    def complete(self, run, *, delivered_at=None):
-        run["phase"] = "complete"
-        run.pop("delivery_error", None)
-        run.pop("progress_retry", None)
-        if delivered_at:
-            run["delivered_at"] = delivered_at
-            if run.get("delivery_attempts") and (first := run.get("delivery_first_failed_at") or run.get("delivery_failed_at")):
-                if (wait := elapsed_seconds(first, delivered_at)) is not None:
-                    run["delivery_wait_seconds"] = round(wait, 3)
-        self.store.put(run, stats=self.timing_stats(run))
+    def complete(self, run, *, delivered_at=None, reply_notice=False):
+        return self.delivery.complete(run, delivered_at=delivered_at, reply_notice=reply_notice)
 
     def flush_stats(self, run=None):
         """Retry timeline rows and timing fields without touching delivery or execution."""
@@ -989,119 +953,31 @@ class Worker:
                 self.store.stats_done(item)
 
     def deliver(self, run):
-        page = self.notion.page(run["page_id"])
-        if page.get("archived") or page.get("in_trash"):
-            raise NotionError("任务页已删除或移入回收站；本地结果已保留，恢复页面后自动补交")
-        if not updates_issue_status(run):
-            if not self.route_matches(page, run):
-                run.update(phase="hold", error="附属 Agent 执行期间路由变化，请人工对账")
-                self.store.put(run)
-                return
-            if run.get("delivery_format") == "page_timeline":
-                self.deliver_timeline(run)
-            else:
-                self.deliver_conversation(run)
-            return
-        remote_id = value(page, "最近运行 ID")
-        if remote_id != run["id"] or not self.route_matches(page, run):
-            run.update(phase="hold", error="Notion 运行 ID 或路由被修改，已暂停回写；人工核对后 resolve")
-            self.store.put(run)
-            return
-        if value(page, "状态") not in ("执行中", run["target_status"]):
-            run.update(phase="hold", error="Notion 状态被人工修改，保留本地交付，等待人工对账")
-            self.store.put(run)
-            return
-        if run.get("delivery_format") == "page_timeline":
-            self.deliver_timeline(run)
-            return
-        if run.get("delivery_format") == "conversation":
-            self.deliver_conversation(run)
-            return
-        for index, chunk in enumerate(run["chunks"]):
-            key = str(index)
-            if key not in run["sent_chunks"]:
-                marker = f"Agent result · {run['id']} · {index + 1}/{len(run['chunks'])}"
-                block_id = self.notion.result_chunk(run["page_id"], marker, chunk)
-                run["sent_chunks"][key] = block_id
-                self.store.put(run)
-        if self.config.comments and not run.get("comment_sent"):
-            self.notion.comment(run["page_id"], f"[notion-agent:{run['id']}:delivery]",
-                                f"{run['target_status']}；{run['machine']} / {run['agent']}。完整结果见本页 Agent result。")
-            run["comment_sent"] = True
-            self.store.put(run)
-        # Recheck route immediately before transitioning; never overwrite a newer run.
-        page = self.notion.page(run["page_id"])
-        if (value(page, "最近运行 ID") != run["id"] or not self.route_matches(page, run)
-                or value(page, "状态") not in ("执行中", run["target_status"])):
-            run.update(phase="hold", error="交付期间路由或状态变化，请人工对账")
-            self.store.put(run)
-            return
-        delivered_at = now()
-        summary = format_final_summary(run, delivered_at)
-        self.notion.update(run["page_id"], status=run["target_status"], summary=summary)
-        self.complete(run, delivered_at=delivered_at)
-        log.info("交付 %s -> %s", run["id"], run["target_status"])
+        return self.delivery.deliver(run)
 
     def conversation_message(self, run, key, message, discussion_id=None):
-        operation = run.setdefault("comment_operations", {}).setdefault(key, {})
-        return self.notion.post_comment(run["page_id"], message, operation,
-                                       lambda: self.store.put(run), discussion_id,
-                                       display_name="调度程序" if key == "claim" or key.startswith("stop-") else run["agent"])
+        return self.delivery.conversation_message(run, key, message, discussion_id)
+
+    def schedule_notices(self):
+        return self.delivery.schedule_notices()
 
     def schedule_claim_notices(self):
-        if self.claim_notice_task is None or self.claim_notice_task.done():
-            due = self.store.claim_notices_due(now())
-            if due:
-                self.claim_notice_task = asyncio.create_task(self.flush_claim_notices(due))
+        return self.delivery.schedule_claim_notices()
+
+    def schedule_reply_notices(self):
+        return self.delivery.schedule_reply_notices()
 
     def claim_notice_run(self, run_id):
-        run = self.jobs[run_id][0] if run_id in self.jobs else self.store.get(run_id)
-        if not run or run.get("resolution") or self.store.latest(run["page_id"])["id"] != run_id:
-            return None
-        return run
+        return self.delivery.claim_notice_run(run_id)
 
     def check_claim_notice_route(self, run):
-        page = self.notion.page(run["page_id"])
-        return not (page.get("archived") or page.get("in_trash")) and self.route_matches(page, run)
+        return self.delivery.check_claim_notice_route(run)
 
     async def send_claim_notice(self, run_id):
-        run = self.claim_notice_run(run_id)
-        if run is None:
-            self.store.claim_notice_done(run_id)
-            return
-        if run["phase"] == "hold":
-            return
-        if not await asyncio.to_thread(self.check_claim_notice_route, copy.deepcopy(run)):
-            raise NotionError("任务页不可用或路由已变化")
-        operation = copy.deepcopy(run["comment_operations"]["claim"])
-        # Preserve the target used for reconciliation even if the result opens its own thread.
-        discussion_id = operation.get("target_discussion_id",
-                                      operation.get("discussion_id", run.get("trigger", {}).get("discussion_id")))
-
-        def persist():
-            current = self.claim_notice_run(run_id)
-            # A newer run's identical notice must not become the receipt of an older attempt.
-            if not current or current["phase"] == "hold":
-                raise NotionError("开工通知所属运行已变化")
-            operations = current["comment_operations"]
-            operations["claim"] = copy.deepcopy(operation)
-            if (operation.get("remote_discussion_id") and not current.get("discussion_id")
-                    and "reply-0" not in operations and "reply-notice" not in operations):
-                current["discussion_id"] = operation["remote_discussion_id"]
-            self.store.put(current)
-
-        await self.notion.post_comment_async(run["page_id"], f"{run['agent']} 开始处理这个任务。",
-                                            operation, persist, discussion_id, display_name="调度程序")
-        self.store.claim_notice_done(run_id)
+        return await self.delivery.send_claim_notice(run_id)
 
     async def flush_claim_notices(self, due):
-        for run_id in due:
-            try:
-                await self.send_claim_notice(run_id)
-            except Exception as error:
-                retry_at = datetime.now(timezone.utc) + timedelta(minutes=1)
-                self.store.defer_claim_notice(run_id, retry_at.isoformat())
-                log.warning("开工通知 %s 待重试：%s: %s", run_id, type(error).__name__, error)
+        return await self.delivery.flush_claim_notices(due)
 
     def sync_execution(self, run):
         source = run.get("execution_data_source_id", self.config.execution_data_source_id)
@@ -1109,131 +985,16 @@ class Worker:
             self.notion.sync_execution(source, run, lambda: self.store.put(run))
 
     def deliver_conversation(self, run):
-        claim = run.get("comment_operations", {}).get("claim")
-        if claim is not None:
-            if not claim.get("comment_id"):
-                self.store.put(run, claim_notice=True)
-                self.schedule_claim_notices()
-            elif not run.get("discussion_id") and "reply-0" not in run["comment_operations"]:
-                run["discussion_id"] = claim["remote_discussion_id"]
-        discussion_id = run.get("discussion_id")
-        for index, chunk in enumerate(run["reply_chunks"]):
-            _, discussion_id = self.conversation_message(run, f"reply-{index}", chunk, discussion_id)
-            run["discussion_id"] = discussion_id
-            self.store.put(run)
-        if not updates_issue_status(run):
-            if not self.route_matches(self.notion.page(run["page_id"]), run):
-                run.update(phase="hold", error="附属 Agent 交付期间路由变化，请人工对账")
-                self.store.put(run)
-            else:
-                self.complete(run, delivered_at=now())
-            return
-        page = self.notion.page(run["page_id"])
-        if (value(page, "最近运行 ID") != run["id"] or not self.route_matches(page, run)
-                or value(page, "状态") not in ("执行中", run["target_status"])):
-            run.update(phase="hold", error="交付期间路由或状态变化，请人工对账")
-            self.store.put(run)
-            return
-        delivered_at = now()
-        summary = format_final_summary(run, delivered_at)
-        self.notion.update(run["page_id"], status=run["target_status"], summary=summary)
-        self.complete(run, delivered_at=delivered_at)
-        log.info("评论交付 %s -> %s", run["id"], run["target_status"])
+        return self.delivery.deliver_conversation(run)
 
     def ensure_user_timeline_entry(self, run, section_id):
-        if run.get("automatic"):
-            return False
-        wrote = False
-        for trigger in run_triggers(run):
-            key = f"timeline-user:{run['page_id']}:{trigger['id']}"
-            operation = self.store.metadata(key) or {}
-            if operation.get("written") or operation.get("block_id"):
-                continue
-            ts = format_timeline_time(trigger.get("created_time") or run["started_at"])
-            meta = f"{ts} · 评论"
-            text = text_of(trigger.get("rich_text", [])).strip()
-            self.notion.append_timeline_entry(
-                section_id, "用户", meta, text, operation,
-                lambda key=key, operation=operation: self.store.save_metadata(key, operation),
-            )
-            wrote = True
-        return wrote
+        return self.delivery.ensure_user_timeline_entry(run, section_id)
 
     def handoff_timeline_uncertain(self, run):
-        reason = run["timeline_uncertain"]
-        if updates_issue_status(run):
-            page = self.notion.page(run["page_id"])
-            if (not page.get("archived") and not page.get("in_trash")
-                    and value(page, "最近运行 ID") == run["id"]
-                    and self.route_matches(page, run)
-                    and value(page, "状态") in ("执行中", "需处理")):
-                summary = f"对话记录回写结果未确认，已转人工处理：{reason}"
-                self.notion.update(run["page_id"], status="需处理", summary=summary)
-                run["target_status"] = "需处理"
-        run.update(
-            phase="hold",
-            delivery_error=f"TimelineWriteUncertain: {reason}",
-        )
-        self.store.put(run, stats=self.execution_stats(run))
-        log.error("运行 %s 对话记录回写结果不明确，已转人工处理：%s", run["id"], reason)
-
-    def _ensure_timeline_section(self, page_id, operation, persist):
-        fn = self.notion.ensure_timeline_section
-        if "operation" in inspect.signature(fn).parameters:
-            return fn(page_id, operation=operation, persist=persist)
-        return fn(page_id)
+        return self.delivery.handoff_timeline_uncertain(run)
 
     def deliver_timeline(self, run):
-        if run.get("timeline_uncertain"):
-            self.handoff_timeline_uncertain(run)
-            return
-        claim = run.get("comment_operations", {}).get("claim")
-        if claim is not None:
-            if not claim.get("comment_id"):
-                self.store.put(run, claim_notice=True)
-                self.schedule_claim_notices()
-            elif not run.get("discussion_id") and "reply-notice" not in run["comment_operations"]:
-                run["discussion_id"] = claim["remote_discussion_id"]
-        operation = run.setdefault("timeline_delivery", {})
-        if not operation.get("written"):
-            try:
-                persist = lambda: self.store.put(run)
-                section_id = self._ensure_timeline_section(run["page_id"], operation, persist)
-                if self.ensure_user_timeline_entry(run, section_id):
-                    section_id = self._ensure_timeline_section(run["page_id"], operation, persist)
-                self.notion.append_timeline_entry(
-                    section_id, run["agent"], run["timeline_meta"], run["timeline_answer"],
-                    operation, persist,
-                )
-            except TimelineWriteUncertain as error:
-                run["timeline_uncertain"] = str(error)
-                run["delivery_error"] = f"{type(error).__name__}: {error}"
-                self.store.put(run)
-                self.handoff_timeline_uncertain(run)
-                return
-        if self.config.comments and run.get("reply_notice"):
-            discussion_id = run.get("discussion_id")
-            _, discussion_id = self.conversation_message(run, "reply-notice", run["reply_notice"], discussion_id)
-            run["discussion_id"] = discussion_id
-            self.store.put(run)
-        if not updates_issue_status(run):
-            if not self.route_matches(self.notion.page(run["page_id"]), run):
-                run.update(phase="hold", error="附属 Agent 交付期间路由变化，请人工对账")
-                self.store.put(run)
-            else:
-                self.complete(run, delivered_at=now())
-            return
-        page = self.notion.page(run["page_id"])
-        if (value(page, "最近运行 ID") != run["id"] or not self.route_matches(page, run)
-                or value(page, "状态") not in ("执行中", run["target_status"])):
-            run.update(phase="hold", error="交付期间路由或状态变化，请人工对账")
-            self.store.put(run)
-            return
-        delivered_at = now()
-        summary = format_final_summary(run, delivered_at)
-        self.notion.update(run["page_id"], status=run["target_status"], summary=summary)
-        self.complete(run, delivered_at=delivered_at)
-        log.info("正文交付 %s -> %s", run["id"], run["target_status"])
+        return self.delivery.deliver_timeline(run)
 
     def reject(self, page, reason):
         current = self.effective_page(self.notion.page(page["id"]))
@@ -1614,7 +1375,7 @@ class Worker:
             await self.scan_steers()
             self.recover()
             self.flush_stats()
-            self.schedule_claim_notices()
+            self.schedule_notices()
             self.maybe_prune_image_cache()
             if guarded := [run["id"] for run in self.store.all(active=True) if self.guards_machine(run)]:
                 log.warning("运行 %s 的进程可能仍在执行，本轮不接新任务", ", ".join(guarded))
@@ -1714,10 +1475,9 @@ class Worker:
 
     async def once(self):
         result = await self.scan()
-        # The one-shot process may exit after delivering a result. Give the notice already
+        # The one-shot process may exit after delivering a result. Give any notice already
         # in flight a chance to save its receipt before closing the event loop.
-        if self.claim_notice_task is not None:
-            await self.claim_notice_task
+        await self.delivery.wait_for_notices()
         return result
 
     def recover_steer(self, item):
@@ -2105,9 +1865,7 @@ class Worker:
                     log.error("扫描失败，%s 秒后重试：%s: %s", delay, type(error).__name__, error)
                 await asyncio.sleep(delay)
         finally:
-            jobs = [progress_job, *(job for _, job in self.jobs.values())]
-            if self.claim_notice_task is not None:
-                jobs.append(self.claim_notice_task)
+            jobs = [progress_job, *(job for _, job in self.jobs.values()), *self.delivery.pending_tasks()]
             for job in jobs:
                 job.cancel()
             await asyncio.gather(*jobs, return_exceptions=True)

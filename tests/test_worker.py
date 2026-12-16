@@ -596,7 +596,7 @@ class WorkerTests(unittest.IsolatedAsyncioTestCase):
         original_list_comments = self.notion.list_comments
         card2_comments = [{
             "id": "wt-followup-1",
-            "created_time": "2026-12-16T08:00:00Z",
+            "created_time": "2099-01-01T08:00:00Z",
             "discussion_id": "thread-wt-1",
             "created_by": {"id": "user-1", "type": "person"},
             "rich_text": rich("@codex 关掉开关后继续"),
@@ -698,9 +698,9 @@ class WorkerTests(unittest.IsolatedAsyncioTestCase):
         card4["properties"]["最近运行 ID"]["rich_text"] = []
         self.notion.extra_pages["page-4"] = card4
         card_comments = {
-            "page-2": [{"id": "c-p2", "created_time": "2026-12-16T08:10:00Z", "discussion_id": "d-p2",
+            "page-2": [{"id": "c-p2", "created_time": "2099-01-01T08:10:00Z", "discussion_id": "d-p2",
                         "created_by": {"id": "u1", "type": "person"}, "rich_text": rich("@codex 并行续聊2")}],
-            "page-3": [{"id": "c-p3", "created_time": "2026-12-16T08:10:00Z", "discussion_id": "d-p3",
+            "page-3": [{"id": "c-p3", "created_time": "2099-01-01T08:10:00Z", "discussion_id": "d-p3",
                         "created_by": {"id": "u1", "type": "person"}, "rich_text": rich("@codex 并行续聊3")}],
         }
         self.notion.list_comments = lambda pid: card_comments.get(pid, [])
@@ -727,7 +727,7 @@ class WorkerTests(unittest.IsolatedAsyncioTestCase):
         wt2 = Path(self.store.history("page-2")[0]["workspace"])
         wt2.rename(wt2.with_name("moved-wt2"))
         card_comments["page-2"].append({
-            "id": "c-p2-missing", "created_time": "2026-12-16T08:20:00Z", "discussion_id": "d-p2",
+            "id": "c-p2-missing", "created_time": "2099-01-01T08:20:00Z", "discussion_id": "d-p2",
             "created_by": {"id": "u1", "type": "person"}, "rich_text": rich("@codex 缺失目录"),
         })
         bg_worker.runner = self.fake_runner
@@ -1124,8 +1124,18 @@ else:
             if fields.get("run_id") and len(self.store.all()) == 3:
                 raise NotionError("callback claim written, response lost")
         self.notion.update = lose_callback_claim
+        failed_entries = set()
+        original_append = self.notion.append_timeline_entry
+        def lose_first_body_write(section_id, author, meta, text, operation, persist):
+            entry_before = operation.get("entry_id")
+            original_append(section_id, author, meta, text, operation, persist)
+            if author != "用户" and entry_before is None and operation["entry_id"] not in failed_entries:
+                failed_entries.add(operation["entry_id"])
+                operation.pop("written", None)
+                persist()
+                raise NotionError("timeline response lost")
+        self.notion.append_timeline_entry = lose_first_body_write
         for i in range(3):
-            self.notion.reply_fault = "lost"
             await Worker(self.config, self.notion, self.store).scan()
             self.assertEqual(len(self.store.all()), i + 1)
             self.assertEqual(self.store.all()[-1]["phase"], "delivering")
@@ -1258,6 +1268,10 @@ else:
     def claim_notices_due(self):
         with self.store.db:
             self.store.db.execute("UPDATE claim_notice_outbox SET next_at=''")
+
+    def reply_notices_due(self):
+        with self.store.db:
+            self.store.db.execute("UPDATE reply_notice_outbox SET next_at=''")
 
     def assert_delivery_pending(self, run_id=None):
         run = self.store.get(run_id) if run_id else self.store.all()[-1]
@@ -1678,9 +1692,13 @@ else:
         self.notion = RemoteCommentNotion(page())
         self.notion.reply_fault = "lost"
         await self.notice_first_worker().once()
-        run = self.assert_delivery_pending()
-        self.assertEqual(value(self.notion.p, "状态"), "执行中")
+        run, = self.store.all()
+        self.assertEqual(run["phase"], "complete")
+        self.assertEqual(value(self.notion.p, "状态"), "待我验收")
+        self.assertTrue(run["comment_operations"]["reply-notice"]["attempted"])
+        self.assertNotIn("comment_id", run["comment_operations"]["reply-notice"])
         self.restart()
+        self.reply_notices_due()
         await self.worker().once()
         self.assertEqual(self.calls, 1)
         self.assertEqual(len(self.notion.posts), 2)
@@ -1853,13 +1871,16 @@ print(json.dumps({"type": "result", "subtype": "success", "session_id": "claude-
         self.notion.claim_fault = "vanished"
         self.notion.reply_fault = "lost"
         await self.notice_first_worker().once()
-        run = self.assert_delivery_pending()
+        run, = self.store.all()
+        self.assertEqual(run["phase"], "complete")
+        self.assertEqual(value(self.notion.p, "状态"), "待我验收")
         self.assertIsNone(run.get("discussion_id"))
         self.assertIsNone(run["comment_operations"]["reply-notice"]["discussion_id"])
 
         self.notion.remote.extend(self.notion.hidden)
         self.restart()
         self.claim_notices_due()
+        self.reply_notices_due()
         await self.worker().once()
 
         run, = self.store.all()
@@ -1875,15 +1896,24 @@ print(json.dumps({"type": "result", "subtype": "success", "session_id": "claude-
         self.add_card("page-2", "demo")
         self.notion.reply_fault = "vanished"
         await self.notice_first_worker().once()
-        run = self.assert_delivery_pending()
-        for _ in range(2):
+        run = self.store.latest("page-1")
+        self.assertEqual(run["phase"], "complete")
+        self.assertEqual(value(self.notion.p, "状态"), "待我验收")
+        self.assertNotIn("comment_id", run["comment_operations"]["reply-notice"])
+        for _ in range(3):
             self.restart()
+            self.reply_notices_due()
             await self.worker().once()
-        run = self.assert_delivery_pending(run["id"])
-        self.assertIn("CommentWriteUncertain", run["delivery_error"])
+        run = self.store.get(run["id"])
+        reply_op = run["comment_operations"]["reply-notice"]
+        self.assertEqual(run["phase"], "complete")
+        self.assertTrue(reply_op["uncertain_exhausted"])
+        self.assertTrue(reply_op["notice_stopped"])
+        self.assertEqual(reply_op["uncertain_reconcile_checks"], 3)
+        self.assertIn("CommentWriteUncertain", reply_op["last_error"])
         self.assertEqual(self.calls, 2)
         self.assertEqual(sum(1 for page_id, body in self.notion.posts if page_id == "page-1" and body.get("discussion_id")), 1)
-        self.assertEqual(value(self.notion.p, "状态"), "执行中")
+        self.assertEqual(value(self.notion.p, "状态"), "待我验收")
         self.assertEqual(value(self.notion.card("page-2"), "状态"), "待我验收")
 
     async def test_rerouted_card_waits_alone_without_overwriting_human_status(self):
@@ -3494,22 +3524,20 @@ sys.exit(1)
 
     async def test_delivery_retry_distinguishes_retry_from_execution_dedupes_writes_and_recovers_without_duplicates(self):
         self.notion = RemoteCommentNotion(page())
-        original_request = self.notion.request
-        reply_failures_remaining = [3]
+        original_append = self.notion.append_timeline_entry
+        body_failures_remaining = [3]
 
-        def flaky_request(method, path, body=None):
-            if (method == "POST" and path == "comments"
-                    and body.get("display_name", {}).get("custom", {}).get("name") != "调度程序"
-                    and reply_failures_remaining[0] > 0):
-                reply_failures_remaining[0] -= 1
-                if reply_failures_remaining[0] == 2:
-                    # First attempt writes remotely and loses response; later attempts fail before reaching Notion.
-                    self.notion.reply_fault = "lost"
-                    return original_request(method, path, body)
-                raise NotionError("Notion POST comments: HTTP 502")
-            return original_request(method, path, body)
+        def flaky_append(section_id, author, meta, text, operation, persist):
+            if author != "用户" and body_failures_remaining[0] > 0:
+                body_failures_remaining[0] -= 1
+                if body_failures_remaining[0] == 2:
+                    # First attempt writes remotely and loses response; later attempts fail transiently before confirming.
+                    self.notion.fail_delivery_once = True
+                    return original_append(section_id, author, meta, text, operation, persist)
+                raise NotionError("Notion PATCH blocks/children: HTTP 502")
+            return original_append(section_id, author, meta, text, operation, persist)
 
-        self.notion.request = flaky_request
+        self.notion.append_timeline_entry = flaky_append
 
         started, release = asyncio.Event(), asyncio.Event()
 
@@ -3537,7 +3565,7 @@ sys.exit(1)
             worker.flush_progress()
             self.assertEqual(value(self.notion.p, "运行摘要"), "████░░░░░░ 40% · 正在实现功能 · 约剩 5 分钟")
 
-            # Finish execution at 04:01 -> attempt 1 of delivery fails (response lost).
+            # Finish execution at 04:01 -> attempt 1 of body delivery fails (response lost).
             clock.now.return_value = datetime.fromisoformat("2026-12-10T04:01:00+00:00")
             release.set()
             await job
@@ -3546,14 +3574,6 @@ sys.exit(1)
             self.assertEqual(value(self.notion.p, "运行摘要"), "结果待回写 · 已重试 1 次 · 等待不足 1 分钟")
 
             # Attempt 2 fails at 04:03 -> retry summary updates.
-            # Note: RemoteCommentNotion reconciles lost comment via GET comments on retry, so fail GET comments for attempts 2 & 3.
-            def fail_get_comments_twice(method, path, body=None):
-                if method == "GET" and path.startswith("comments?") and reply_failures_remaining[0] > 0:
-                    reply_failures_remaining[0] -= 1
-                    raise NotionError("Notion GET comments: HTTP 502")
-                return original_request(method, path, body)
-
-            self.notion.request = fail_get_comments_twice
             clock.now.return_value = datetime.fromisoformat("2026-12-10T04:03:00+00:00")
             await worker.scan()
             self.assertEqual(value(self.notion.p, "运行摘要"), "结果待回写 · 已重试 2 次 · 等待 2 分钟")

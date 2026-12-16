@@ -12,6 +12,7 @@ import tomllib
 from pathlib import Path
 
 from .config import initial, load, save
+from .delivery import notice_alerts
 from .explain import parse_share_url, run_explain
 from .notion import Notion
 from .runners import process_alive
@@ -125,6 +126,8 @@ def run(args):
                             "delivery_wait_seconds", "progress_retry", "workspace_branch", "workspace_base"):
                     if r.get(key) is not None:
                         row[key] = r[key]
+                if alerts := notice_alerts(r):
+                    row["notice_alerts"] = alerts
                 print(json.dumps(row, ensure_ascii=False))
             for item in store.network_retries():
                 print(json.dumps({"network_retry": item["scope"], **item}, ensure_ascii=False))

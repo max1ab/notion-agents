@@ -69,6 +69,7 @@ class Store:
             self.db.execute("INSERT OR IGNORE INTO stats_outbox (channel, key, page_id, run_id) "
                             "SELECT 'execution', id, page_id, id FROM runs WHERE phase != 'complete'")
         self.db.execute("CREATE TABLE IF NOT EXISTS claim_notice_outbox (run_id TEXT PRIMARY KEY, next_at TEXT NOT NULL)")
+        self.db.execute("CREATE TABLE IF NOT EXISTS reply_notice_outbox (run_id TEXT PRIMARY KEY, next_at TEXT NOT NULL)")
         self.db.execute(
             "CREATE TABLE IF NOT EXISTS image_cache_blobs ("
             "sha256 TEXT PRIMARY KEY, media_type TEXT NOT NULL, ext TEXT NOT NULL, "
@@ -231,7 +232,7 @@ class Store:
         operations.extend(item.get("notice", {}) for item in self.steers(page_id))
         return {op["comment_id"] for op in operations if op.get("comment_id")}
 
-    def put(self, run, stats=(), *, claim_notice=False, clear_card_retry=False):
+    def put(self, run, stats=(), *, claim_notice=False, reply_notice=False, clear_card_retry=False):
         with self.db:
             for trigger in run_triggers(run):
                 self.db.execute("INSERT OR IGNORE INTO comment_triggers VALUES (?,?,?,?)",
@@ -244,6 +245,8 @@ class Store:
                 self.db.execute("DELETE FROM network_retries WHERE scope='card' AND target_id=?", (run["page_id"],))
             if claim_notice:
                 self.db.execute("INSERT OR IGNORE INTO claim_notice_outbox VALUES (?, '')", (run["id"],))
+            if reply_notice:
+                self.db.execute("INSERT OR IGNORE INTO reply_notice_outbox VALUES (?, '')", (run["id"],))
             # Queue statistics in the same transaction as the run state they describe.
             for channel, key in stats:
                 self.db.execute("INSERT INTO stats_outbox (channel, key, page_id, run_id) VALUES (?,?,?,?) "
@@ -262,6 +265,19 @@ class Store:
     def claim_notice_done(self, run_id):
         with self.db:
             self.db.execute("DELETE FROM claim_notice_outbox WHERE run_id=?", (run_id,))
+
+    def reply_notices_due(self, current):
+        return [row[0] for row in self.db.execute("SELECT run_id FROM reply_notice_outbox WHERE next_at <= ? ORDER BY rowid",
+                                                  (current,))]
+
+    def defer_reply_notice(self, run_id, next_at):
+        with self.db:
+            self.db.execute("INSERT INTO reply_notice_outbox VALUES (?, ?) ON CONFLICT(run_id) DO UPDATE SET next_at=excluded.next_at",
+                            (run_id, next_at))
+
+    def reply_notice_done(self, run_id):
+        with self.db:
+            self.db.execute("DELETE FROM reply_notice_outbox WHERE run_id=?", (run_id,))
 
     def pending_stats(self):
         columns = ("channel", "key", "page_id", "run_id", "attempts", "next_at", "error")
