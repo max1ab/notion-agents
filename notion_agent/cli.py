@@ -122,7 +122,7 @@ def run(args):
                                                    "delivery_error", "delivery_attempts")}
                 for key in ("trigger_created_at", "claim_wait_seconds", "claim_retry_attempts",
                             "delivery_retry_stage", "delivery_first_failed_at", "delivery_failed_at",
-                            "delivery_wait_seconds", "progress_retry"):
+                            "delivery_wait_seconds", "progress_retry", "workspace_branch", "workspace_base"):
                     if r.get(key) is not None:
                         row[key] = r[key]
                 print(json.dumps(row, ensure_ascii=False))

@@ -11,6 +11,7 @@ import sqlite3
 import subprocess
 import urllib.parse
 
+from . import workspace
 from .runners import child_environment
 
 FORK_AGENTS = ("Codex", "Claude Code")
@@ -146,6 +147,8 @@ def prepare_explain(config, url: str) -> ExplainLaunch:
         raise ValueError(f"{agent} CLI 不存在或不可执行：{binary or '未配置'}")
     argv = fork_command(agent, binary, session_id, workspace_path)
     env = child_environment(config, agent, settings)
+    if run.get("workspace_branch"):
+        workspace.verify_worktree(run, env)
     return ExplainLaunch(
         page_id=page_id,
         run=run,

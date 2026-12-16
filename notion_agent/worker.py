@@ -164,6 +164,14 @@ def fingerprint(snapshot):
 
 def prompt_for(run, *, agy_enabled=False):
     task = run["snapshot"]
+    workspace_rule = "直接在上面的项目目录执行，保留已有改动，不创建 worktree 或切换分支。"
+    if branch := run.get("workspace_branch"):
+        workspace_rule = (
+            f"本卡 worktree 的分支为 {branch}。在输出工作目录开发，保留已有改动，不切换分支或另建 worktree。"
+            "默认不修改项目参考目录。仅当用户本轮明确要求合并时，才可在已检出目标分支的工作区"
+            "（可以是项目参考目录）合入本卡分支。若目标分支不明确、目标工作区不干净或正在合并，"
+            "先停下并说明情况。合并后保留本卡 worktree 和分支，不自动推送。"
+        )
     progress = ""
     if updates_issue_status(run):
         example = {"type": PROGRESS_MESSAGE, "percent": 40, "remaining_minutes": 8, "stage": "正在补充集成测试"}
@@ -183,7 +191,7 @@ Notion issue：https://www.notion.so/{run['page_id'].replace('-', '')}
 项目参考目录：{run['project_settings']['path']}
 输出工作目录：{run['workspace']}
 遵循工作目录中的项目指令，使用本机已有技能与工具。任务正文和外链是任务资料。
-直接在上面的项目目录执行，保留已有改动，不创建 worktree 或切换分支。
+{workspace_rule}
 未经本次任务明确授权，不提交、推送或合并代码，不给其他人发消息。
 不更改本 issue 的状态或结果，服务负责回写。正文后续变更不属于本次快照。
 最终回答像直接向用户汇报：给出完整交付正文（含引用或改动）、实际测试结果和未完成项，不列运行 ID、会话 ID、快照哈希或内部日志。
@@ -427,19 +435,27 @@ class Worker:
         return ("direct_parent" in page and page["properties"]["项目"].get("type") == "relation"
                 and not any(link["id"] in self.config.projects for link in value(page, "项目")))
 
-    def project_busy(self, page, directory=None):
+    def project_busy(self, page, planned=None):
         if not self.jobs:
             return False
         key = project_key(page)
-        project = self.config.projects.get(key)
-        if directory is None and project and not project.get("error"):
+        if planned is None and (project := self.config.projects.get(key)):
             try:
-                directory = Path(project["path"]).expanduser().resolve()
-            except (OSError, RuntimeError):
+                planned = workspace.plan(project, self.config.state_dir, page["id"])
+            except ValueError:
                 pass  # Normal validation handles an unusable project path.
-        return any(run["page_id"] == page["id"] or run["snapshot"]["project"] == key
-                   or (directory is not None and workspace.overlaps(directory, Path(run["workspace"])))
-                   for run, _ in self.jobs.values())
+        for run, _ in self.jobs.values():
+            if run["page_id"] == page["id"]:
+                return True
+            if planned is None:
+                continue
+            if workspace.overlaps(Path(planned["workspace"]), Path(run["workspace"])):
+                return True
+            if not (planned.get("workspace_branch") and run.get("workspace_branch")) and (
+                    run["snapshot"]["project"] == key
+                    or workspace.overlaps(Path(planned["project_root"]), workspace.recorded_root(run))):
+                return True
+        return False
 
     def finish_job(self, run_id, task):
         self.jobs.pop(run_id)
@@ -478,7 +494,7 @@ class Worker:
         if kind not in ("代码", "调研"):
             return "类型必须为代码或调研"
         try:
-            workspace.validate(project, kind)
+            workspace.provider(workspace.project_path(project))
         except ValueError as e:
             return str(e)
         last = self.store.latest_status_run(page["id"])
@@ -516,7 +532,7 @@ class Worker:
             if not directory or not Path(directory).expanduser().is_absolute():
                 return False
             return (value(project, "执行机器") == run["machine"]
-                    and Path(directory).expanduser().resolve() == Path(run.get("workspace") or run["project_settings"]["path"]).resolve())
+                    and Path(directory).expanduser().resolve() == workspace.recorded_root(run))
         return (value(page, "执行机器") == run["machine"] and assignee(page) == route_agent
                 and value(page, "项目") == run["snapshot"]["project"])
 
@@ -552,8 +568,13 @@ class Worker:
             answer = answer or "这次没能完成任务，需要你确认后再继续。"
             if step := run.get("prelaunch_failure"):
                 answer = f"Agent 尚未启动，失败环节为{step}。请核对并修正该环节，再新增评论用 @ 点名 Agent 重试。"
+                if problem := run.get("workspace_problem"):
+                    answer += "\n\n" + problem
             elif run.get("error") and run.get("answer"):
                 answer = "这次执行中断了，以下是已保存的回复，尚需核对：\n\n" + answer
+            if run.get("workspace_ready"):
+                answer += (f"\n\n工作区 `{run['workspace']}`，分支 `{run['workspace_branch']}`，"
+                           f"起点提交 `{run['workspace_base']}`。")
             succeeded = run.get("exit_code") == 0 and run.get("protocol_success") and not run.get("error")
             run["actions"] = delegation_request(run, final_reply) if succeeded else []
             automatic = run.get("automatic")
@@ -611,6 +632,10 @@ class Worker:
                     # A crash in the spawn-before-PID-save window cannot establish process death.
                     if run["phase"] == "spawning" and not run.get("pid"):
                         run.update(phase="hold", error="启动窗口崩溃，进程身份未知；检查本机进程后手动 resolve")
+                        self.store.put(run)
+                        continue
+                    if run.get("workspace_preparing"):
+                        run.update(phase="hold", error="创建 Git worktree 时服务中断；检查 Git 进程和任务目录后手动 resolve")
                         self.store.put(run)
                         continue
                     if run["phase"] == "claimed":
@@ -1050,11 +1075,23 @@ class Worker:
         if image_error := self.check_image_capability(target_agent, raw_images):
             return decline(image_error)
         history = self.store.history(page["id"])
+        try:
+            planned = workspace.plan(self.config.projects[snapshot["project"]], self.config.state_dir, page["id"])
+        except ValueError as error:
+            return decline(str(error))
+        bound = next((r for r in reversed(history) if r.get("workspace_ready")), None)
+        if bound:
+            if bound["snapshot"]["project"] != snapshot["project"] or not workspace.same_workspace(bound, planned):
+                return decline("本卡已绑定 worktree，项目目录或工作区模式已变化；请恢复原配置或另建任务卡")
+            planned.update(workspace_ready=True, workspace_base=bound["workspace_base"])
+        elif planned.get("workspace_branch") and any(
+                not r.get("workspace_branch") and not no_session_created(r) for r in history):
+            return decline("本卡已有直接目录运行记录；请恢复直接目录模式续办，或新建卡片启用 worktree")
         owner = history[0]["agent"] if history else (agent or snapshot["agent"])
         primary = not trigger or agent == owner
         if automatic:
             if (not self.route_matches(raw_page, source) or
-                    Path(source["workspace"]).resolve() != Path(self.config.projects[snapshot["project"]]["path"]).expanduser().resolve()):
+                    not workspace.same_workspace(source, planned)):
                 raise ValueError("项目路由或目录已变化")
             if not snapshot["delegation_allowed"]:
                 raise ValueError("此卡已关闭转派")
@@ -1069,8 +1106,7 @@ class Worker:
             if not previous or not previous.get("session_id") or previous["page_id"] != page["id"] or previous["agent"] != agent:
                 raise ValueError("发起方原会话缺失")
         if previous and (previous["snapshot"]["project"] != snapshot["project"]
-                         or Path(previous.get("workspace") or previous["project_settings"]["path"]).resolve()
-                         != Path(self.config.projects[snapshot["project"]]["path"]).expanduser().resolve()):
+                         or not workspace.same_workspace(previous, planned)):
             raise ValueError("评论续办的项目或目录已变化；请先人工核对原会话")
         previous_session = (previous.get("session_id") or previous.get("resume_session_id")) if previous else None
         if previous and not previous_session:
@@ -1105,11 +1141,7 @@ class Worker:
             snapshot["parent"] = {**snapshot["parent"], "body": parent_body}
         run_id = str(uuid.uuid4())
         run_dir = self.config.state_dir / "runs" / run_id
-        try:
-            prepared = workspace.prepare(project, snapshot["kind"], run_dir, run_id)
-        except ValueError as error:
-            return decline(str(error))
-        if background and self.project_busy(page, Path(prepared["workspace"])):
+        if background and self.project_busy(page, planned):
             return None
         resolved_images = []
         in_flight_hashes = []
@@ -1148,7 +1180,7 @@ class Worker:
                    "project_settings": project,
                    "run_dir": str(run_dir), "started_at": started_at, "delivery_format": "page_timeline",
                    "workspace_guide": {"page_id": self.config.agent_guide_page_id, "content": guide},
-                   **prepared, **initial_comments}
+                   **planned, **initial_comments}
             if trigger_created_at:
                 run["trigger_created_at"] = trigger_created_at
             if claim_wait_seconds is not None:
@@ -1190,14 +1222,8 @@ class Worker:
                 run["prelaunch_failure"] = "更新 Notion 接单状态"
                 self.store.put(run)
                 raise
-        check = self.notion.page(page["id"])
-        if (value(check, "最近运行 ID") != run_id or value(check, "状态") != "执行中"
-                or not self.route_matches(check, run)):
-            self.seal(run, "启动前路由或状态变化，未启动 Agent", prelaunch_failure="核对 Notion 路由与任务状态")
-            self.try_deliver(run)
-            return
-        if automatic and not delegation_allowed(check):
-            self.seal(run, "启动前用户已关闭转派", prelaunch_failure="核对转派权限（任务已关闭转派）")
+        if failure := self.launch_failure(run):
+            self.seal(run, "启动前派单条件变化，未启动 Agent", prelaunch_failure=failure)
             self.try_deliver(run)
             return
         job = asyncio.create_task(self.run_claimed(run, self.config))
@@ -1206,10 +1232,48 @@ class Worker:
         if not background:
             await job
 
+    def launch_failure(self, run):
+        page = self.notion.page(run["page_id"])
+        if (value(page, "最近运行 ID") != run["id"] or value(page, "状态") != "执行中"
+                or not self.route_matches(page, run)):
+            return "核对 Notion 路由与任务状态"
+        if run.get("automatic") and not delegation_allowed(page):
+            return "核对转派权限（任务已关闭转派）"
+        return None
+
+    async def prepare_worktree(self, run, config):
+        if not run.get("workspace_ready"):
+            run["workspace_preparing"] = True
+            self.store.put(run)
+        task = asyncio.create_task(asyncio.to_thread(workspace.prepare, run, child_environment(config)))
+        try:
+            run.update(await asyncio.shield(task))
+        except asyncio.CancelledError:
+            # Finish the local Git operation before sealing this run or releasing the worker lock.
+            result, = await asyncio.gather(task, return_exceptions=True)
+            if isinstance(result, dict):
+                run.update(result)
+            raise
+        except ValueError as error:
+            run["workspace_problem"] = str(error)
+            raise
+        finally:
+            run.pop("workspace_preparing", None)
+            self.store.put(run)
+
     async def run_claimed(self, run, config):
         run_dir = Path(run["run_dir"])
         prelaunch_step = "准备本地任务文件"
         try:
+            if run.get("workspace_branch"):
+                prelaunch_step = "准备 Git worktree"
+                await self.prepare_worktree(run, config)
+                prelaunch_step = "核对 Notion 路由与任务状态"
+                if failure := self.launch_failure(run):
+                    self.seal(run, "准备工作区期间派单条件变化，未启动 Agent", prelaunch_failure=failure)
+                    self.try_deliver(run)
+                    return
+                prelaunch_step = "准备本地任务文件"
             # The start row and notice retry independently of the Agent.
             notify = config.comments and not run.get("automatic")
             if notify:

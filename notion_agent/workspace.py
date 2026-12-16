@@ -1,19 +1,143 @@
+import hashlib
+import os
+import signal
+import subprocess
+import tomllib
 from pathlib import Path
 
 
-def validate(project, kind):
+def project_path(project):
     if project.get("error"):
         raise ValueError(project["error"])
     path = Path(project["path"]).expanduser()
     if not path.is_absolute():
         raise ValueError("项目目录必须是绝对路径")
-    if not path.is_dir():
-        raise ValueError(f"项目目录不存在：{path}")
+    try:
+        if path.is_dir():
+            return path.resolve()
+    except (OSError, RuntimeError) as error:
+        raise ValueError(f"无法读取项目目录：{path}") from error
+    raise ValueError(f"项目目录不存在：{path}")
 
 
-def prepare(project, kind, run_dir, run_id):
-    validate(project, kind)
-    return {"workspace": str(Path(project["path"]).expanduser().resolve())}
+def provider(root):
+    config = root / ".notion-agent.toml"
+    try:
+        data = tomllib.loads(config.read_text(encoding="utf-8"))
+    except FileNotFoundError as error:
+        if config.is_symlink():
+            raise ValueError(f"项目配置 {config.name} 指向不存在的文件") from error
+        return "direct"
+    except (OSError, ValueError) as error:
+        raise ValueError(f"无法读取项目配置 {config.name}：{error}") from error
+    settings = data.get("workspace", {})
+    if not isinstance(settings, dict) or settings.get("provider", "direct") not in ("direct", "worktree"):
+        raise ValueError(".notion-agent.toml 的 workspace.provider 必须为 direct 或 worktree")
+    return settings.get("provider", "direct")
+
+
+def plan(project, state_dir, page_id):
+    """Resolve the execution directory without creating it or changing Git state."""
+    root = project_path(project)
+    mode = provider(root)
+    result = {"project_root": str(root), "workspace": str(root), "workspace_provider": mode}
+    if mode == "worktree":
+        key = hashlib.sha256(page_id.replace("-", "").lower().encode()).hexdigest()[:24]
+        result.update(workspace=str(state_dir / "worktrees" / key), workspace_branch=f"notion-agent/{key}")
+    return result
+
+
+def recorded_root(run):
+    if "project_root" in run:
+        return Path(run["project_root"])
+    # Existing records ran directly in the configured directory.
+    return Path(run.get("workspace") or run["project_settings"]["path"]).resolve()
+
+
+def same_workspace(run, planned):
+    directory = Path(run.get("workspace") or run["project_settings"]["path"])
+    if "project_root" not in run:
+        directory = directory.resolve()
+    return recorded_root(run) == Path(planned["project_root"]) and directory == Path(planned["workspace"])
+
+
+def _git(root, env, *args, failure):
+    argv = ["git", "-c", "core.hooksPath=/dev/null", "-C", str(root), *args]
+    try:
+        process = subprocess.Popen(argv, env=env, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                                   stderr=subprocess.DEVNULL, text=True, errors="surrogateescape", start_new_session=True)
+    except FileNotFoundError as error:
+        raise ValueError("启用 worktree 的项目需要本机 PATH 中的 Git") from error
+    with process:
+        try:
+            output, _ = process.communicate(timeout=60)
+        except subprocess.TimeoutExpired as error:
+            try:
+                os.killpg(process.pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+            process.wait()
+            raise ValueError(f"{failure}（Git 超时）") from error
+    if process.returncode:
+        raise ValueError(failure)
+    return output
+
+
+def _registered_worktree(root, directory, env):
+    listing = _git(root, env, "worktree", "list", "--porcelain", "-z", failure="无法读取 Git worktree 列表")
+    for block in listing.split("\0\0"):
+        first, _, rest = block.partition("\0")
+        if first.startswith("worktree ") and Path(first.removeprefix("worktree ")) == directory:
+            return rest.split("\0")
+    return None
+
+
+def _worktree_settings(run, env):
+    root = recorded_root(run)
+    directory = Path(run["workspace"])
+    if directory.resolve() != directory:
+        raise ValueError("worktree 路径经过符号链接，请核对原目录")
+    # Inherited Git variables can redirect even an explicit -C to another repository.
+    git_env = {key: value for key, value in env.items() if not key.startswith("GIT_")}
+    failure = "启用 worktree 的项目需要将本机目录配置为 Git 仓库根目录"
+    top = _git(root, git_env, "rev-parse", "--show-toplevel", failure=failure)
+    if Path(top.removesuffix("\n")).resolve() != root:
+        raise ValueError(failure)
+    return root, directory, git_env
+
+
+def _verify_worktree(root, directory, branch, registration, env):
+    failure = "原 worktree 已不存在或目录、仓库、分支发生变化，请先核对原工作区"
+    if (not directory.is_dir() or not (directory / ".git").is_file()
+            or registration is None or f"branch refs/heads/{branch}" not in registration):
+        raise ValueError(failure)
+    for_path = ("rev-parse", "--path-format=absolute", "--git-common-dir")
+    project_git = _git(root, env, *for_path, failure=failure)
+    worktree_git = _git(directory, env, *for_path, failure=failure)
+    if Path(project_git.removesuffix("\n")).resolve() != Path(worktree_git.removesuffix("\n")).resolve():
+        raise ValueError(failure)
+
+
+def verify_worktree(run, env):
+    root, directory, env = _worktree_settings(run, env)
+    _verify_worktree(root, directory, run["workspace_branch"], _registered_worktree(root, directory, env), env)
+
+
+def prepare(run, env):
+    """Materialize a locally recorded plan after the Notion claim has been confirmed."""
+    root, directory, env = _worktree_settings(run, env)
+    branch = run["workspace_branch"]
+    registration = _registered_worktree(root, directory, env)
+    if run.get("workspace_ready"):
+        _verify_worktree(root, directory, branch, registration, env)
+        return {}
+    if registration is not None or directory.exists():
+        raise ValueError("预定 worktree 路径已有目录或 Git 注册记录，请人工核对后重试")
+    base = _git(root, env, "rev-parse", "--verify", "HEAD^{commit}", failure="启用 worktree 的项目需要至少一个 Git 提交").strip()
+    directory.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+    _git(root, env, "worktree", "add", "-b", branch, "--", str(directory), base,
+         failure=f"创建 Git worktree 失败，请核对保留的目录及分支 {branch}")
+    return {"workspace_base": base, "workspace_ready": True}
 
 
 def overlaps(first: Path, second: Path):

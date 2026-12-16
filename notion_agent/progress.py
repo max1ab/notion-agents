@@ -71,17 +71,16 @@ def format_claim_retry_summary(attempts, wait_seconds):
 
 
 def format_claim_summary(run):
-    if fact := claim_wait_fact(run):
-        return f"{run['agent']} 正在处理这个任务 · {fact}"
-    return f"{run['agent']} 正在处理这个任务。"
+    base = f"{run['agent']} 正在处理这个任务"
+    facts = [fact for fact in (claim_wait_fact(run), run.get("workspace_branch")) if fact]
+    return " · ".join([base, *facts]) if facts else base + "。"
 
 
 def format_running_progress_summary(run, progress_summary):
     if progress_summary is None:
         return None
-    if fact := claim_wait_fact(run):
-        return f"{progress_summary} · {fact}"
-    return progress_summary
+    facts = (claim_wait_fact(run), run.get("workspace_branch"))
+    return " · ".join([progress_summary, *(fact for fact in facts if fact)])
 
 
 def format_delivery_retry_summary(run, current_time):
@@ -94,6 +93,8 @@ def format_delivery_retry_summary(run, current_time):
     parts = [stage, f"已重试 {attempts} 次"]
     if phrase := _wait_phrase(wait_seconds):
         parts.append(phrase)
+    if branch := run.get("workspace_branch"):
+        parts.append(branch)
     return " · ".join(parts)
 
 
@@ -112,6 +113,8 @@ def format_final_summary(run, delivered_at=None):
             facts.append(f"结果回写重试 {attempts} 次（等待 {format_wait_duration(wait_seconds)}）")
         else:
             facts.append(f"结果回写重试 {attempts} 次")
+    if run.get("workspace_ready"):
+        facts.append(run["workspace_branch"])
     if facts:
         return base + " · " + " · ".join(facts)
     return base + "。"

@@ -15,7 +15,7 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from unittest.mock import patch
 
-from notion_agent import cli
+from notion_agent import cli, workspace
 from notion_agent.config import initial, load, save
 from notion_agent.markdown import TIMELINE_SECTION_TITLE, heading_block, timeline_entry_block
 from notion_agent.notion import (Notion, NotionError, NotionRequestRejected, CommentWriteUncertain,
@@ -26,7 +26,6 @@ from notion_agent.runners import command, execute, parse_events, child_environme
 from notion_agent.store import Store, instance_lock
 from notion_agent.worker import (Worker, outcome, readable_answer, mentioned_agents, prompt_for,
                                  scan_retry_delay, COLD_COMMENT_SCAN_SECONDS)
-from notion_agent.workspace import prepare
 
 
 def page(machine="test-machine", agent="Codex", kind="调研"):
@@ -291,6 +290,179 @@ class WorkerTests(unittest.IsolatedAsyncioTestCase):
 
     def enable_claude(self):
         self.config.agents["Claude Code"].update(command="/usr/bin/true", enabled=True)
+
+    def enable_fake_worktrees(self):
+        (self.root / ".notion-agent.toml").write_text('[workspace]\nprovider = "worktree"\n')
+        created = {}
+        base = "a" * 40
+
+        def git(root, env, *args, failure):
+            if args == ("rev-parse", "--show-toplevel"):
+                return str(self.root.resolve()) + "\n"
+            if args == ("rev-parse", "--path-format=absolute", "--git-common-dir"):
+                return str(self.root / ".git") + "\n"
+            if args == ("worktree", "list", "--porcelain", "-z"):
+                return "".join(f"worktree {path}\0HEAD {base}\0branch refs/heads/{branch}\0\0"
+                               for path, branch in created.items())
+            if args == ("rev-parse", "--verify", "HEAD^{commit}"):
+                return base + "\n"
+            operation, add, flag, branch, separator, path, commit = args
+            self.assertEqual((operation, add, flag, separator, commit), ("worktree", "add", "-b", "--", base))
+            self.assertNotIn(path, created)
+            Path(path).mkdir()
+            (Path(path) / ".git").write_text("fake git registration")
+            created[path] = branch
+            return ""
+
+        patcher = patch("notion_agent.workspace._git", side_effect=git)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        return created
+
+    async def test_same_project_worktrees_run_concurrently_and_keep_project_checkout_untouched(self):
+        created = self.enable_fake_worktrees()
+        projects = self.relation_project()
+        other = copy.deepcopy(self.notion.p)
+        other["id"] = "page-2"
+        self.notion.extra_pages[other["id"]] = other
+        child = self.root / "direct-child"
+        child.mkdir()
+        projects["project-direct"] = {**projects["project-1"], "path": str(child)}
+        direct = copy.deepcopy(other)
+        direct["id"] = "page-direct"
+        direct["properties"]["项目"]["relation"] = [{"id": "project-direct"}]
+        self.notion.extra_pages[direct["id"]] = direct
+        main_file = self.root / "user-edits.txt"
+        main_file.write_text("未提交的用户改动")
+        started, release = asyncio.Queue(), asyncio.Event()
+
+        async def runner(config, run, store):
+            (Path(run["workspace"]) / "agent.txt").write_text(run["page_id"])
+            started.put_nowait(run)
+            await release.wait()
+            await self.fake_runner(config, run, store)
+
+        worker = Worker(self.config, self.notion, self.store, runner)
+        await worker.scan(background=True)
+        jobs = [job for _, job in worker.jobs.values()]
+        try:
+            runs = [await asyncio.wait_for(started.get(), 5) for _ in range(2)]
+            self.assertEqual({r["page_id"] for r in runs}, {"page-1", "page-2"})
+            self.assertEqual(len(created), 2)
+            self.assertEqual(value(direct, "状态"), "待办")
+            for run in runs:
+                target = Path(run["workspace"])
+                self.assertEqual(target.parent, self.config.state_dir / "worktrees")
+                self.assertEqual((target / "agent.txt").read_text(), run["page_id"])
+                self.assertEqual(run["project_root"], str(self.root.resolve()))
+                self.assertIn("不修改项目参考目录", (Path(run["run_dir"]) / "prompt.txt").read_text())
+            self.assertEqual(main_file.read_text(), "未提交的用户改动")
+            self.assertFalse((self.root / "agent.txt").exists())
+        finally:
+            release.set()
+            await asyncio.gather(*jobs)
+            if worker.claim_notice_task:
+                await worker.claim_notice_task
+        for run in runs:
+            card = self.notion.card(run["page_id"])
+            self.assertEqual(value(card, "状态"), "待我验收")
+            self.assertIn(run["workspace_branch"], value(card, "运行摘要"))
+            self.assertIn(run["workspace"], self.store.get(run["id"])["timeline_answer"])
+
+    async def test_worktree_merge_comment_keeps_source_branch_and_requires_explicit_approval(self):
+        self.enable_fake_worktrees()
+        worker = self.worker()
+        await worker.scan()
+        self.incoming("@codex 合并到 main", "merge-worktree")
+        await worker.scan()
+        if worker.claim_notice_task:
+            await worker.claim_notice_task
+        first, resumed = self.store.history("page-1")
+        self.assertEqual(resumed["workspace"], first["workspace"])
+        prompt = (Path(resumed["run_dir"]) / "prompt.txt").read_text()
+        self.assertIn(first["workspace_branch"], prompt)
+        self.assertIn("@codex 合并到 main", prompt)
+        self.assertIn("仅当用户本轮明确要求合并时", prompt)
+        self.assertIn("保留本卡 worktree 和分支，不自动推送", prompt)
+
+    async def test_worktree_resumes_after_reopening_store_and_missing_worktree_is_not_recreated(self):
+        created = self.enable_fake_worktrees()
+        self.relation_project()
+        self.enable_claude()
+        worker = self.worker()
+        await worker.scan()
+        if worker.claim_notice_task:
+            await worker.claim_notice_task
+        first, = self.store.all()
+        target = Path(first["workspace"])
+        (target / "uncommitted.txt").write_text("保留")
+
+        self.store.db.close()
+        self.store = Store(self.config.state_dir)
+        worker = self.worker()
+        self.incoming("@codex 续办原任务", "resume-worktree")
+        await worker.scan()
+        _, resumed = self.store.history(first["page_id"])
+        self.assertEqual(resumed["resume_session_id"], "actual-session")
+        self.assertEqual(resumed["workspace"], first["workspace"])
+        self.assertEqual(resumed["workspace_base"], first["workspace_base"])
+        self.assertEqual((target / "uncommitted.txt").read_text(), "保留")
+        self.assertEqual(len(created), 1)
+
+        self.incoming("@claude 审查原工作区", "review-worktree")
+        await worker.scan()
+        review = self.store.history(first["page_id"])[-1]
+        self.assertEqual(review["agent"], "Claude Code")
+        self.assertIsNone(review["resume_session_id"])
+        self.assertEqual(review["workspace"], first["workspace"])
+        self.assertEqual(len(created), 1)
+
+        target.rename(target.with_name("manually-moved"))
+        self.incoming("@codex 工作区已移动", "missing-worktree")
+        await worker.scan()
+        last = self.store.history(first["page_id"])[-1]
+        self.assertEqual(self.calls, 3)
+        self.assertFalse(target.exists())
+        self.assertEqual(value(self.notion.p, "状态"), "需处理")
+        self.assertIn("原 worktree 已不存在", last["timeline_answer"])
+        if worker.claim_notice_task:
+            await worker.claim_notice_task
+
+    async def test_enabling_worktrees_does_not_move_existing_direct_sessions(self):
+        worker = self.worker()
+        await worker.scan()
+        created = self.enable_fake_worktrees()
+        self.incoming("@codex 续办已有任务", "prior-direct")
+        await worker.scan()
+        self.assertEqual(self.calls, 1)
+        self.assertFalse(created)
+        self.assertIn("本卡已有直接目录运行记录", str(self.notion.comments))
+        if worker.claim_notice_task:
+            await worker.claim_notice_task
+
+    async def test_worktree_dry_run_and_unconfirmed_claim_never_create_a_workspace(self):
+        created = self.enable_fake_worktrees()
+        worker = self.worker()
+        result, = await worker.scan(dry_run=True)
+        self.assertTrue(result["eligible"])
+        with patch.object(self.notion, "update", side_effect=NotionError("接单响应丢失")):
+            await worker.scan()
+        self.assertFalse(created)
+        self.assertFalse((self.config.state_dir / "worktrees").exists())
+        self.assertEqual(self.calls, 0)
+
+    async def test_uncertain_worktree_creation_after_restart_requires_reconciliation(self):
+        self.enable_fake_worktrees()
+        with patch.object(self.notion, "update", side_effect=NotionError("接单响应丢失")):
+            await self.worker().scan()
+        run, = self.store.all()
+        run["workspace_preparing"] = True
+        self.store.put(run)
+        await self.worker().scan()
+        stopped = self.store.get(run["id"])
+        self.assertEqual(stopped["phase"], "hold")
+        self.assertIn("创建 Git worktree 时服务中断", stopped["error"])
+        self.assertEqual(self.calls, 0)
 
     async def test_progress_counts_down_on_the_current_run_and_final_summary_replaces_it(self):
         started = asyncio.Event()
@@ -3762,7 +3934,7 @@ class UnitTests(unittest.TestCase):
         self.assertEqual(notion.result_chunk("page", "Agent result · run · 1/1", "hello"), "block")
         self.assertEqual(len(remote), 1)
 
-    def test_both_task_types_use_existing_project_directory(self):
+    def test_direct_plan_uses_existing_non_git_project_directory(self):
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
             project = root / "project"
@@ -3770,10 +3942,10 @@ class UnitTests(unittest.TestCase):
             (project / "existing.txt").write_text("uncommitted user content")
             run = root / "logs"
             run.mkdir()
-            for kind in ("代码", "调研"):
-                data = prepare({"path": str(project)}, kind, run, "test")
-                self.assertEqual(data, {"workspace": str(project.resolve())})
-                self.assertEqual((project / "existing.txt").read_text(), "uncommitted user content")
+            data = workspace.plan({"path": str(project)}, run, "test")
+            self.assertEqual(data["workspace_provider"], "direct")
+            self.assertEqual(data["workspace"], str(project.resolve()))
+            self.assertEqual((project / "existing.txt").read_text(), "uncommitted user content")
             self.assertFalse((run / "workspace").exists())
             self.assertFalse((project / ".git").exists())
 
@@ -3781,7 +3953,7 @@ class UnitTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as td:
             missing = Path(td) / "missing"
             with self.assertRaises(ValueError):
-                prepare({"path": str(missing)}, "代码", Path(td), "test")
+                workspace.plan({"path": str(missing)}, Path(td), "test")
             self.assertFalse(missing.exists())
 
     def test_notion_projects_pagination_duplicate_and_machine_filter(self):
