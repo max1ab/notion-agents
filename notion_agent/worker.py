@@ -588,7 +588,7 @@ class Worker:
         if checked(page, "禁用记忆"):
             try:
                 extra = disable_memory_args_for(agent, c.agents[agent])
-                if agent == "Codex" and c.agents[agent].get("live_steer", True):
+                if extra and agent == "Codex" and c.agents[agent].get("live_steer", True):
                     codex_app_server_args(extra, source_label="agents.Codex.disable_memory_args")
             except ValueError as error:
                 return str(error)

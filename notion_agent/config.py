@@ -22,7 +22,7 @@ def validate_agy(agent):
     if "args" in agent:
         raise ValueError("agy 不支持自定义 args，请使用 permissions 配置权限规则")
     if "disable_memory_args" in agent:
-        raise ValueError("agy 不支持自定义 disable_memory_args，暂不支持按任务禁用记忆")
+        raise ValueError("agy 不支持自定义 disable_memory_args；未配置时默认无记忆并直接运行")
     permissions = agent.get("permissions", {})
     if not isinstance(permissions, dict) or not all(
             kind in {"allow", "ask", "deny"} and isinstance(rules, list)
@@ -139,7 +139,7 @@ def load(path: Path) -> Config:
                                    for item in disable_args)):
                     raise ValueError(
                         f"{name} disable_memory_args 必须为非空字符串数组；"
-                        "若暂不启用按任务禁用记忆请删除该字段，避免静默启用记忆"
+                        "若该 Agent 本机未安装记忆插件请删除该字段"
                     )
     projects = data.get("projects", {})
     for project in projects.values():

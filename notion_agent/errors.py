@@ -157,7 +157,7 @@ _TEXT_FALLBACK_RULES: tuple[tuple[str, re.Pattern[str]], ...] = (
         re.compile(
             r"invalid\s+transport|unrecognized\s+option|unexpected\s+argument|unknown\s+(?:option|flag)"
             r"|error\s+loading\s+config|failed\s+to\s+load\s+bootstrap\s+configuration|config\.toml|strict-config"
-            r"|disable_memory_args|Codex\s+App\s+Server\s+不支持配置参数|Codex\s+参数.*缺少值|agy\s+暂不支持按任务禁用记忆",
+            r"|disable_memory_args|Codex\s+App\s+Server\s+不支持配置参数|Codex\s+参数.*缺少值",
             re.I,
         ),
     ),
@@ -429,15 +429,12 @@ def _classify_prelaunch(run: dict) -> RunFailure:
     if problem := run.get("workspace_problem"):
         code, msg = "launch_failed", sanitize_text(str(problem))
         next_step = f"核对工作区后用 {mention} 重试。"
-    elif "disable_memory_args" in raw_error and "未配置有效" in raw_error:
-        code, msg = "config_error", "未配置有效的 disable_memory_args，请在 config.toml 中显式配置"
-        next_step = f"补充本机 config.toml 配置后用 {mention} 重试。"
+    elif "disable_memory_args" in raw_error and ("配置无效" in raw_error or "不支持自定义" in raw_error):
+        code, msg = "config_error", "disable_memory_args 配置无效，请检查 config.toml"
+        next_step = f"修正本机 config.toml 后用 {mention} 重试。"
     elif "Codex App Server 不支持配置参数" in raw_error or ("Codex 参数" in raw_error and "缺少值" in raw_error):
         code, msg = "config_error", "Codex 启动参数配置无效，请检查 config.toml 的 args 与 disable_memory_args"
         next_step = f"修正本机 config.toml 后用 {mention} 重试。"
-    elif "agy 暂不支持按任务禁用记忆" in raw_error:
-        code, msg = "config_error", "agy 暂不支持按任务禁用记忆"
-        next_step = "取消勾选「禁用记忆」或改派其他 Agent 后重试。"
     elif "服务曾中断" in raw_error or "服务停止" in raw_error:
         code, msg = "interrupted", "服务中断，未自动重跑"
         next_step = f"确认服务恢复后用 {mention} 重试。"

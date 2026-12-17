@@ -212,7 +212,7 @@ Run `doctor`, add `agy` to the board's assignee options and the optional executi
 
 Add the optional `禁用记忆` checkbox to your board. The worker reads it when starting a new process for a task, follow-up, or handoff. Existing session history stays visible when resuming a conversation.
 
-Configure `disable_memory_args` per agent in each machine's `config.toml`. Normal tasks use `args`. When `禁用记忆` is checked, the worker appends `disable_memory_args` in order after `args` without hardcoding CLI switches or guessing MCP server names. If `disable_memory_args` is missing or empty, the worker declines the card or comment with an explicit message instead of silently running with memory enabled.
+Configure `disable_memory_args` per agent in each machine's `config.toml`. Normal tasks use `args`. When `禁用记忆` is checked, the worker appends `disable_memory_args` in order after `args` without hardcoding CLI switches or guessing MCP server names. Configure `disable_memory_args` on agents that have memory plugins installed on that machine; agents without `disable_memory_args` are treated as having no memory configured and run normally without extra flags (use `doctor` to verify each agent's configuration).
 
 ```toml
 [agents.Codex]
@@ -229,7 +229,7 @@ disable_memory_args = ["--safe-mode"]
 | --- | --- |
 | Codex | Appends `agents.Codex.disable_memory_args` in order. Use `codex --disable plugins mcp list` under the service account to check whether standalone memory MCP servers exist on this machine; plugin-provided MCP servers stop when `--disable plugins` is set. Passing `mcp_servers.<name>.enabled=false` for an unregistered server makes Codex exit with `invalid transport`. |
 | Claude Code | Appends `agents."Claude Code".disable_memory_args` in order (typically `["--safe-mode"]`, which also disables custom plugins, hooks, MCP, skills, and `CLAUDE.md` while keeping local terminal permissions). |
-| agy | The worker declines the task and explains that per-issue memory disabling is unsupported (`disable_memory_args` is not accepted under `[agents.agy]`). |
+| agy | `disable_memory_args` is not accepted under `[agents.agy]`; when unconfigured, agy is treated as having no memory configured and runs normally on cards with `禁用记忆` checked (direct assignment, `@agy` comments, and handoffs). |
 
 **Migrating from `memory_mcp_servers`**: The dedicated `memory_mcp_servers` key has been removed and `config.toml` loading fails with a migration hint if it is still present. Remove `memory_mcp_servers` from `[agents.Codex]` and configure `disable_memory_args` explicitly:
 

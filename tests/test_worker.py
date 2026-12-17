@@ -2116,43 +2116,67 @@ print(json.dumps({"type": "result", "subtype": "success", "session_id": "claude-
             self.assertEqual(run["resume_session_id"], "actual-session")
         self.assertEqual([r["snapshot"]["disable_memory"] for r in self.store.all()], [False, True, False])
 
-    async def test_missing_disable_memory_args_declines_without_silently_enabling_memory(self):
+    async def test_unconfigured_disable_memory_args_runs_normally_and_invalid_args_decline(self):
         self.enable_claude()
+        self.config.agents["agy"] = {"command": "/usr/bin/true"}
         self.notion.p["properties"]["禁用记忆"] = {"type": "checkbox", "checkbox": True}
         worker = self.worker()
 
+        # 1) Agents without disable_memory_args (Codex, Claude Code, agy) default to no memory and run normally.
         dry = await worker.scan(dry_run=True)
         self.assertEqual(len(dry), 1)
-        self.assertFalse(dry[0]["eligible"])
-        self.assertIn("disable_memory_args", dry[0]["reason"])
+        self.assertTrue(dry[0]["eligible"])
 
         await worker.scan()
-        self.assertEqual(self.calls, 0)
-        self.assertEqual(value(self.notion.p, "状态"), "草稿")
-        self.assertIn("disable_memory_args", value(self.notion.p, "运行摘要"))
+        self.assertEqual(self.calls, 1)
+        self.assertEqual(value(self.notion.p, "状态"), "待我验收")
 
-        # Comment follow-up for Claude Code without disable_memory_args is also declined explicitly.
-        self.incoming("@claude 请用无记忆模式检查")
+        # Comment follow-up for Claude Code and agy without disable_memory_args also succeeds.
+        self.incoming("@claude 请用无记忆模式检查", id="c-claude")
         await worker.scan()
-        self.assertEqual(self.calls, 0)
-        self.assertTrue(any("disable_memory_args" in text and "暂未接单" in text for text in self.notion.comments.values()))
+        self.assertEqual(self.calls, 2)
 
-        # Unsupported Codex app-server option in disable_memory_args is rejected when live_steer is enabled.
-        self.config.agents["Codex"]["disable_memory_args"] = ["--unknown-flag"]
-        self.notion.update("page-1", status="待办")
+        self.incoming("@agy 请在禁用记忆下整理文档", id="c-agy")
         await worker.scan()
-        self.assertEqual(self.calls, 0)
-        self.assertEqual(value(self.notion.p, "状态"), "草稿")
-        self.assertIn("agents.Codex.disable_memory_args", value(self.notion.p, "运行摘要"))
+        self.assertEqual(self.calls, 3)
+        self.assertEqual(self.store.all()[-1]["agent"], "agy")
+        self.assertTrue(self.store.all()[-1]["snapshot"]["disable_memory"])
 
-        # Automatic handoff stops when target agent lacks disable_memory_args.
+        # Direct assignment to agy on a card with 禁用记忆 checked succeeds.
+        self.add_card("page-agy", "demo")
+        self.notion.card("page-agy")["properties"]["执行人"] = {"type": "select", "select": {"name": "agy"}}
+        self.notion.card("page-agy")["properties"]["禁用记忆"] = {"type": "checkbox", "checkbox": True}
+        await worker.scan()
+        self.assertEqual(self.calls, 4)
+        self.assertEqual(self.store.latest("page-agy")["agent"], "agy")
+
+        # Automatic handoff from Codex to agy on a card with 禁用记忆 checked succeeds.
+        self.add_card("page-handoff", "demo")
+        self.notion.card("page-handoff")["properties"]["禁用记忆"] = {"type": "checkbox", "checkbox": True}
         self.config.agents["Codex"]["disable_memory_args"] = ["--disable", "plugins", "--disable", "hooks", "--disable", "memories"]
-        self.notion.update("page-1", status="待办")
-        await Worker(self.config, self.notion, self.store, self.delegate).scan()
-        self.assertEqual(self.calls, 1)
-        await Worker(self.config, self.notion, self.store, self.delegate).scan()
-        self.assertEqual(self.calls, 1)
-        self.assertTrue(any("自动派单停止" in text and "disable_memory_args" in text for text in self.notion.comments.values()))
+        async def handoff_to_agy(config, run, store):
+            await self.fake_runner(config, run, store)
+            if run["agent"] == "Codex":
+                run["answer"] = "@agy 请接手文档整理\n" + json.dumps(outcome(run["answer"]))
+        handoff_worker = Worker(self.config, self.notion, self.store, handoff_to_agy)
+        await handoff_worker.scan()
+        await handoff_worker.scan()
+        self.assertEqual([r["agent"] for r in self.store.history("page-handoff")], ["Codex", "agy"])
+
+        # 2) Unsupported Codex app-server option in disable_memory_args is still rejected when live_steer is enabled.
+        self.add_card("page-bad", "demo")
+        self.notion.card("page-bad")["properties"]["禁用记忆"] = {"type": "checkbox", "checkbox": True}
+        self.config.agents["Codex"]["disable_memory_args"] = ["--unknown-flag"]
+        await worker.scan()
+        self.assertEqual(value(self.notion.card("page-bad"), "状态"), "草稿")
+        self.assertIn("agents.Codex.disable_memory_args", value(self.notion.card("page-bad"), "运行摘要"))
+
+        # 3) Explicitly invalid empty disable_memory_args is still rejected before launch.
+        self.config.agents["Codex"]["disable_memory_args"] = []
+        self.notion.update("page-bad", status="待办")
+        await worker.scan()
+        self.assertEqual(value(self.notion.card("page-bad"), "状态"), "草稿")
+        self.assertIn("disable_memory_args", value(self.notion.card("page-bad"), "运行摘要"))
 
     async def test_cli_startup_failure_reports_safe_diagnostics_and_never_leaks_credentials(self):
         # Inject mock credentials into stderr, JSON protocol error, live RPC exception, and prelaunch error.
@@ -4598,14 +4622,21 @@ class UnitTests(unittest.TestCase):
                  "-c", "mcp_servers.hindsight.enabled=false"],
             )
 
-            # Missing or empty disable_memory_args must raise rather than silently enable memory.
+            # Unconfigured disable_memory_args defaults to no extra flags for all agents (including agy).
             for agent in ("Codex", "Claude Code", "agy"):
-                for bad in ({}, {"disable_memory_args": []}):
-                    settings = {"command": "/cli", **bad}
-                    with self.assertRaises(ValueError):
-                        command(agent, settings, root, None, disable_memory=True)
-                    with self.assertRaises(ValueError):
-                        live_command(agent, settings, root, None, True)
+                settings = {"command": "/cli"}
+                self.assertEqual(command(agent, settings, root, None, disable_memory=True),
+                                 command(agent, settings, root, None, disable_memory=False))
+                self.assertEqual(live_command(agent, settings, root, None, True),
+                                 live_command(agent, settings, root, None, False))
+
+            # Explicitly configured invalid disable_memory_args still raises.
+            for agent, bad in (("Codex", []), ("Claude Code", []), ("agy", []), ("agy", ["--safe-mode"])):
+                settings = {"command": "/cli", "disable_memory_args": bad}
+                with self.assertRaises(ValueError):
+                    command(agent, settings, root, None, disable_memory=True)
+                with self.assertRaises(ValueError):
+                    live_command(agent, settings, root, None, True)
 
     def test_disable_memory_args_config_and_migration_validation(self):
         with tempfile.TemporaryDirectory() as td:

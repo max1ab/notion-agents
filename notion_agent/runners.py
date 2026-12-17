@@ -53,15 +53,17 @@ def task_instructions(run_dir):
 
 
 def disable_memory_args_for(agent_name, settings):
+    if "disable_memory_args" not in settings or settings["disable_memory_args"] is None:
+        return []
     if agent_name == "agy":
-        raise ValueError("agy 暂不支持按任务禁用记忆")
-    raw = settings.get("disable_memory_args")
+        raise ValueError("agy 不支持自定义 disable_memory_args；未配置时默认无记忆并直接运行")
+    raw = settings["disable_memory_args"]
     if (not isinstance(raw, list) or not raw
             or not all(isinstance(item, str) and item.strip() and "\0" not in item for item in raw)):
         section = f'[agents."{agent_name}"]' if " " in agent_name else f"[agents.{agent_name}]"
         raise ValueError(
-            f"{agent_name} 未配置有效的 disable_memory_args，无法按任务禁用记忆；"
-            f"请在 config.toml 的 {section} 中显式配置禁用记忆参数"
+            f"{agent_name} 的 disable_memory_args 配置无效，必须为非空字符串数组；"
+            f"请修正或删除 config.toml 的 {section}.disable_memory_args"
         )
     return list(raw)
 
@@ -104,7 +106,7 @@ def codex_app_server_args(args, *, source_label="agents.Codex.args"):
 def command(agent_name, settings, run_dir, session_id=None, *, disable_memory=False):
     if agent_name == "agy":
         if disable_memory:
-            raise ValueError("agy 暂不支持按任务禁用记忆")
+            disable_memory_args_for(agent_name, settings)
         return agy.command(settings, session_id)
     args = list(settings.get("args", []))
     if disable_memory:
@@ -128,14 +130,16 @@ def live_command(agent, settings, run_dir, resume, disable_memory):
         return [*argv, "--input-format", "stream-json", "--replay-user-messages"]
     if agent == "agy":
         if disable_memory:
-            raise ValueError("agy 暂不支持按任务禁用记忆")
+            disable_memory_args_for(agent, settings)
         return agy.acp_command(settings)
     server_args = codex_app_server_args(list(settings.get("args", [])), source_label="agents.Codex.args")
     if disable_memory:
-        server_args.extend(codex_app_server_args(
-            disable_memory_args_for(agent, settings),
-            source_label="agents.Codex.disable_memory_args",
-        ))
+        extra = disable_memory_args_for(agent, settings)
+        if extra:
+            server_args.extend(codex_app_server_args(
+                extra,
+                source_label="agents.Codex.disable_memory_args",
+            ))
     instructions = task_instructions(run_dir)
     if instructions.strip():
         server_args.extend(["-c", "developer_instructions=" + json.dumps(instructions, ensure_ascii=False)])

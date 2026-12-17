@@ -21,7 +21,7 @@ command = "/opt/homebrew/bin/codex"
 args = ["--sandbox", "workspace-write"]
 # 常驻服务默认开启运行中补充。false 保留原来的单次 CLI 调用，只支持续聊。
 # live_steer = false
-# 勾选「禁用记忆」时按顺序追加到 args 之后；未配置或留空时将拒绝接单，避免静默启用记忆。
+# 勾选「禁用记忆」时按顺序追加到 args 之后；未配置时默认该 Agent 无记忆并直接启动。
 # 如本机还存在独立注册的记忆 MCP（可用 `codex --disable plugins mcp list` 核对），
 # 在同一列表中显式追加，例如："-c", "mcp_servers.hindsight.enabled=false"。
 disable_memory_args = ["--disable", "plugins", "--disable", "hooks", "--disable", "memories"]

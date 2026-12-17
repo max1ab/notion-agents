@@ -163,12 +163,11 @@ def run(args):
         for name, settings in config.agents.items():
             available = os.access(settings["command"], os.X_OK)
             print(f"{name}：{'CLI 可用' if available else 'CLI 不存在'} ({settings['command']})")
-            if name != "agy":
-                memory_args = settings.get("disable_memory_args")
-                if memory_args:
-                    print(f"{name} 禁用记忆参数：{json.dumps(memory_args, ensure_ascii=False)}")
-                else:
-                    print(f"{name} 禁用记忆参数：未配置（勾选「禁用记忆」的卡片会被拒绝，不会静默启用记忆）")
+            memory_args = settings.get("disable_memory_args")
+            if memory_args:
+                print(f"{name} 禁用记忆参数：{json.dumps(memory_args, ensure_ascii=False)}")
+            else:
+                print(f"{name} 禁用记忆参数：未配置（默认无记忆，勾选「禁用记忆」时不附带额外参数）")
             failed |= not available
         try:
             notion = Notion(config.token(), config.data_source_id, config.parent_property)

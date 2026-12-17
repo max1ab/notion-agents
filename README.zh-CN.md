@@ -171,7 +171,7 @@ HTTPS_PROXY = "socks5://127.0.0.1:7890"
 
 任务看板支持可选复选框 `禁用记忆`。旧看板缺少字段或卡片未勾选时，Agent 沿用原 `args` 启动参数。每次派单、评论续聊或转派都会读取本次卡片快照。勾选只作用于即将启动的进程；续聊沿用原会话，之前进入历史的内容仍然可见。
 
-勾选 `禁用记忆` 时附加的参数统一在各执行机的 `config.toml` 中按 Agent 配置为 `disable_memory_args`，调度器按列表顺序追加到 `args` 之后，不再硬编码开关或自动猜测 MCP 名称。缺少有效 `disable_memory_args` 配置（未配置或为空数组）时，调度器会明确拒绝接单并提示补齐配置，避免静默启用记忆。
+勾选 `禁用记忆` 时附加的参数统一在各执行机的 `config.toml` 中按 Agent 配置为 `disable_memory_args`，调度器按列表顺序追加到 `args` 之后，不再硬编码开关或自动猜测 MCP 名称。有记忆插件的 Agent 需在对应配置段中声明关闭参数；未配置 `disable_memory_args` 时，默认该 Agent 本机无记忆，勾选 `禁用记忆` 后正常启动且不附带额外参数（可用 `doctor` 核对各 Agent 的实际配置）。
 
 ```toml
 [agents.Codex]
@@ -187,7 +187,7 @@ disable_memory_args = ["--safe-mode"]
 
 - **Codex**：按顺序追加 `[agents.Codex]` 中的 `disable_memory_args`。请在本机服务账号下用 `codex --disable plugins mcp list` 核对是否存在独立注册的记忆 MCP：插件提供的 MCP 会随 `--disable plugins` 关闭，不要再为未独立注册的服务名传入 `mcp_servers.<name>.enabled=false`（否则 Codex 会报 `invalid transport` 退出）；确有独立注册服务时，在同一 `disable_memory_args` 数组中显式追加 `"-c", "mcp_servers.<服务名>.enabled=false"`。
 - **Claude Code**：按顺序追加 `[agents."Claude Code"]` 中的 `disable_memory_args`（通常为 `["--safe-mode"]`；本机核对版本会同时关闭内建自动记忆、自定义插件、Hook、MCP、技能和 `CLAUDE.md`，内建终端仍遵循该机原有的工具权限）。
-- **agy**：暂无本调度器支持的等效开关（配置中也不接受 `disable_memory_args`）。勾选 `禁用记忆` 的卡片会收到无法用 agy 接单的原因。
+- **agy**：不支持自定义 `disable_memory_args`；未配置时默认无记忆，勾选 `禁用记忆` 的卡片可直接指派、评论 `@agy` 或自动转派给 agy 正常执行。
 
 **从 `memory_mcp_servers` 迁移**
 
