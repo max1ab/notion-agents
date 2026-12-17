@@ -34,7 +34,7 @@ python3 -m notion_agent project app /absolute/path/to/repo
 
 | 项目 | 执行机器 | 本机目录 | Worktree（可选） |
 | --- | --- | --- | --- |
-| myapp | 与本机 machine_id 一致 | 本机已存在的绝对目录 | 复选框；勾选后新卡使用独立 Git worktree |
+| myapp | 与本机 machine_id 一致 | 本机已存在的绝对目录 | 复选框；勾选后新卡强制使用独立 Git worktree，未勾选沿用 `.notion-agent.toml` 或默认 `direct` |
 
 任务卡的「项目」是关联属性，直接选择此表的一条记录，无需复制或同步项目名。每个任务只使用一个生效项目；项目记录决定执行机器、目录、工作区模式和项目指令。改名不会断开关联；同名记录也按页面 ID 区分。机器只领取关联项目属于自己的任务。缺目录或相对路径会阻止接单；运行中改派机器或目录会暂停回写，等待人工核对。`Worktree` 列可选且必须为复选框，可按项目在线切换，无需重启服务。
 
@@ -114,24 +114,21 @@ python3 -m notion_agent run
 
 在 Notion「Agent 项目配置」中，照常把「本机目录」指向 Git 仓库根目录，机器需能从 `PATH` 找到 Git。推荐直接在项目表添加可选的 `Worktree` 复选框列（字段定义见 [notion/board.json](notion/board.json)）：
 
-- **直接在线切换**：项目表包含 `Worktree` 复选框时，勾选后该项目的每张新卡使用独立 Git worktree，同项目不同卡可并行；未勾选则直接在项目目录串行执行。无需在仓库创建配置文件，也无需重启服务，下一轮轮询即生效。
-- **优先级与兼容**：当项目表存在 `Worktree` 列时，该字段**优先于**仓库内的 `.notion-agent.toml`（勾选即 `worktree`，未勾选即 `direct`）。当项目表缺失 `Worktree` 列，或仅使用 `config.toml` 的本地 `[projects]` 配置时，兼容原有 `.notion-agent.toml` 行为：
+- **直接在线切换**：项目表包含 `Worktree` 复选框时，勾选后该项目的每张新卡强制使用独立 Git worktree，同项目不同卡可并行；未勾选时沿用仓库内 `.notion-agent.toml` 的配置，未配置时默认直接在项目目录串行执行。无需在仓库创建配置文件，也无需重启服务，下一轮轮询即生效。
+- **优先级与兼容**：新卡首次接单时按以下顺序决定工作区模式：
+  1. **Notion 勾选 `Worktree`**：强制使用内置 `worktree`，覆盖仓库内 `.notion-agent.toml` 的 `provider = "direct"`。
+  2. **Notion 未勾选 `Worktree`、项目表缺失 `Worktree` 列，或仅使用 `config.toml` 的本地 `[projects]` 配置**：读取项目根目录 `.notion-agent.toml` 的 `workspace.provider`（例如 `provider = "worktree"` 仍沿用内置 worktree）：
 
 ```toml
 [workspace]
 provider = "worktree"
 ```
 
-省略 `.notion-agent.toml` 或设置 `provider = "direct"` 时使用直接目录模式。
-
+  3. **未配置 `.notion-agent.toml` 或未设置 `workspace.provider`**：默认使用 `direct` 直接目录模式。非法配置（例如 `Worktree` 字段类型不是 `checkbox`，或 `.notion-agent.toml` 语法/取值非法）仍会报错拦截。
 - **接单与工作区创建**：接单确认后，从项目仓库当前 `HEAD` 的已提交代码创建每卡一个分支和工作区，分别命名为 `notion-agent/<卡片标识>` 和 `<state_dir>/worktrees/<卡片标识>`。工作区从第一次接单时的提交起步，主目录里的未提交改动、未跟踪配置（例如 `.env`）和本地依赖需另行准备。
-- **切换只影响首次接单的新卡**：已有卡片在首次实际绑定工作区（创建 worktree 或在直接目录启动会话）后，后续的评论续聊、多 Agent 点名、自动转派以及服务重启后，均继续沿用首次绑定的目录和模式，不会因切换 `Worktree` 而迁移或中断。仍保留路径、分支安全检查与目录冲突保护：项目归属或「本机目录」变更、原 worktree 被移动/删除/改为符号链接或分支被更换时会拦截并提示核对；同一张卡始终串行；直接目录卡片与同项目（或重叠目录）的 worktree 卡片仍保持互斥。
+- **切换只影响首次接单的新卡**：已有卡片在首次实际绑定工作区（创建 worktree 或在直接目录启动会话）后，后续的评论续聊、多 Agent 点名、自动转派以及服务重启后，均继续沿用首次绑定的目录和模式，不会因切换 `Worktree` 或修改 `.notion-agent.toml` 而迁移或中断。仍保留路径、分支安全检查与目录冲突保护：项目归属或「本机目录」变更、原 worktree 被移动/删除/改为符号链接或分支被更换时会拦截并提示核对；同一张卡始终串行；直接目录卡片与同项目（或重叠目录）的 worktree 卡片仍保持互斥。
 - **并行边界与产物**：并行隔离的是文件目录。任务仍可共用端口、数据库、构建缓存等项目外资源；请按项目需要安排这些资源。「运行摘要」显示分支，「对话记录」给出实际路径与起点提交。可在执行机器用 `git -C "<工作区>" diff <起点提交>` 查看当前改动，再用 `git -C "<工作区>" status --short` 查看未跟踪文件。交付后保留工作区和分支（包括移到「完成」之后），提交、推送、合并和清理由用户决定；需要用原会话续聊或通过 `explain` 查看时请保留该目录。
-- **已用 `.notion-agent.toml` 启用 worktree 的项目迁移提示（避免误关）**：在 Notion 中新增 Checkbox 列时，所有已有行默认**未勾选（`false`）**；由于 `Worktree` 列优先于本地 `.notion-agent.toml`，加列后若未及时勾选，对应项目后续首次接单的新卡会立即落回直接目录模式。迁移建议按以下顺序操作：
-  1. 加列前先盘点所有已通过 `.notion-agent.toml` 配置 `provider = "worktree"` 的项目。
-  2. 先确认这些项目当前没有待领取的新「待办」卡（或短暂停服，待核对完成后再恢复）。
-  3. 在「Agent 项目配置」新增 `Worktree` 复选框列，并**立刻为上述所有项目勾选 `Worktree`**，再放行新卡或恢复服务。
-  4. 运行 `python3 -m notion_agent doctor` 校验项目表字段类型为 `checkbox`。已绑定 worktree 的旧卡不受影响；确认所有执行机均已升级后，可按需移除仓库里的 `.notion-agent.toml`。
+- **已用 `.notion-agent.toml` 启用 worktree 的项目平滑迁移**：在 Notion 中新增 `Worktree` 复选框列时，已有行默认未勾选（`false`），但未勾选不会覆盖本地 `.notion-agent.toml`，因此不会导致原有 `provider = "worktree"` 项目误切回直接目录。建议先运行 `python3 -m notion_agent doctor` 校验字段类型为 `checkbox`；如需改由 Notion 统一控制，可先在对应项目勾选 `Worktree`，确认所有执行机均已升级后再按需移除仓库里的 `.notion-agent.toml`。若要对已配置本地 `provider = "worktree"` 的项目切回直接目录，需保持 Notion 未勾选并移除或修改 `.notion-agent.toml` 中的 `workspace.provider`。
 
 ### 运行中补充指令
 

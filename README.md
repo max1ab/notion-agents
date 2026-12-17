@@ -50,7 +50,7 @@ Add a row to `Agent 项目配置` (project settings).
 | 项目 | Atlas API | Project name |
 | 执行机器 | macbook | Must match this worker's `machine_id` |
 | 本机目录 | `/absolute/path/to/repo` | Existing directory on that machine |
-| Worktree (optional) | `✓` / unchecked | Checkbox; when checked, each new card runs in its own Git worktree |
+| Worktree (optional) | `✓` / unchecked | Checkbox; when checked, each new card forces a built-in Git worktree; when unchecked, `.notion-agent.toml` or `direct` applies |
 
 On each task, select one project using the `项目` relation. The worker uses the linked page ID, so renames and duplicate project names are safe. It reads the machine, working directory, optional `Worktree` mode, and instructions from that page. If the projects database becomes unavailable, the worker pauses new claims until it can read the routing information again. Toggling `Worktree` takes effect on the next poll without restarting the worker.
 
@@ -115,23 +115,20 @@ Enable Notion sub-items on the board to use parent tasks. Run `doctor` to check 
 
 To run multiple cards concurrently on the same Git repository, point `本机目录` to the Git repository root and ensure `git` is available on `PATH`. Add the optional `Worktree` checkbox property to `Agent 项目配置` (see [the board schema](notion/board.json)):
 
-- **Toggle directly in Notion**: When the `Worktree` column exists in `Agent 项目配置`, checking it gives each newly claimed card its own Git worktree so different cards on the same project can run in parallel. Leaving it unchecked runs new cards serially in the project directory. No file in the repository and no worker restart are required; changes apply on the next poll.
-- **Precedence and `.notion-agent.toml` fallback**: When the `Worktree` column is present in `Agent 项目配置`, it **takes precedence over** `.notion-agent.toml` (`checked` → `worktree`, `unchecked` → `direct`). When the column is absent, or when using local `[projects]` in `config.toml`, the worker falls back to `<project-root>/.notion-agent.toml`:
+- **Toggle directly in Notion**: When the `Worktree` column exists in `Agent 项目配置`, checking it forces each newly claimed card into its own built-in Git worktree so different cards on the same project can run in parallel. Leaving it unchecked falls back to `<project-root>/.notion-agent.toml`, or runs new cards serially in the project directory when unconfigured. No file in the repository and no worker restart are required; changes apply on the next poll.
+- **Precedence and `.notion-agent.toml` fallback**: On a card's first claim, the workspace mode is resolved in this order:
+  1. **`Worktree` checked in Notion**: Forces built-in `worktree`, overriding `provider = "direct"` in `<project-root>/.notion-agent.toml`.
+  2. **`Worktree` unchecked, column absent, or local `[projects]` in `config.toml`**: Reads `workspace.provider` from `<project-root>/.notion-agent.toml` (so an unchecked box preserves a repository's `provider = "worktree"` setting):
 
 ```toml
 [workspace]
 provider = "worktree"
 ```
 
-Omitting `.notion-agent.toml` or setting `provider = "direct"` uses direct-directory mode.
-
+  3. **No `.notion-agent.toml` or unset `workspace.provider`**: Defaults to `direct` mode. Invalid configurations (such as a non-checkbox `Worktree` column, malformed `.notion-agent.toml`, or an unsupported `workspace.provider`) still fail validation cleanly.
 - **Worktree lifecycle**: After the claim is confirmed in Notion, the worker creates one branch and directory per card from the repository's current committed `HEAD`, named `notion-agent/<card-key>` and `<state_dir>/worktrees/<card-key>`. Uncommitted changes, untracked files (such as `.env`), and local dependencies from the main checkout are not copied automatically. The run summary shows the branch, and `对话记录` records the worktree path and base commit. Worktrees and branches are kept after delivery (including after moving the card to `完成`); keep them if you plan to continue the session or run `explain`.
-- **First-claim binding and safety**: Toggling `Worktree` (or `.notion-agent.toml`) only affects cards being claimed for the first time (or retrying after a prelaunch failure before any worktree or session was created). Existing cards keep their first-bound directory and mode across follow-up comments, multi-agent mentions, automatic handoffs, and worker restarts. Path, symlink, and branch verification remain enforced: changing a card's project or `本机目录`, moving/deleting a bound worktree, or switching its branch stops the turn for review. The same card always runs serially, and direct-mode cards still serialize against worktree cards on the same project or overlapping directories.
-- **Migrating existing `.notion-agent.toml` worktree projects without accidentally disabling worktree**: Adding a new checkbox column in Notion initializes every existing row to **unchecked (`false`)**. Because the Notion `Worktree` column takes precedence over `.notion-agent.toml`, any project previously enabled via `.notion-agent.toml` will immediately switch newly claimed cards to direct mode until its box is checked. To migrate safely:
-  1. List all projects currently configured with `provider = "worktree"` in `.notion-agent.toml`.
-  2. Pause the worker (or ensure no new `待办` cards for those projects are waiting to be claimed during the schema edit).
-  3. Add the `Worktree` checkbox column to `Agent 项目配置` and **immediately check `Worktree`** on every project that should stay in worktree mode before resuming claims or moving new cards to `待办`.
-  4. Run `python3 -m notion_agent doctor` to confirm the schema check passes. Already-bound worktree cards keep using their existing worktrees regardless of the toggle; once all machines run the updated worker, you can remove `.notion-agent.toml` if no longer needed.
+- **First-claim binding and safety**: Toggling `Worktree` or changing `.notion-agent.toml` only affects cards being claimed for the first time (or retrying after a prelaunch failure before any worktree or session was created). Existing cards keep their first-bound directory and mode across follow-up comments, multi-agent mentions, automatic handoffs, and worker restarts. Path, symlink, and branch verification remain enforced: changing a card's project or `本机目录`, moving/deleting a bound worktree, or switching its branch stops the turn for review. The same card always runs serially, and direct-mode cards still serialize against worktree cards on the same project or overlapping directories.
+- **Migrating existing `.notion-agent.toml` worktree projects**: Adding a new `Worktree` checkbox column in Notion initializes existing rows to unchecked (`false`), which does **not** override `.notion-agent.toml`—projects with `provider = "worktree"` keep using worktrees without interruption. Run `python3 -m notion_agent doctor` to confirm the column type is `checkbox`. To move control into Notion, check `Worktree` on those projects and remove `.notion-agent.toml` once all machines run the updated worker. To switch a repository configured with `provider = "worktree"` back to direct mode, keep `Worktree` unchecked in Notion and update or remove `workspace.provider` in `.notion-agent.toml`.
 
 ### Images and other content
 

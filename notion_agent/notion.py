@@ -207,7 +207,7 @@ def project_worktree_provider(properties):
     prop = properties[PROJECTS_WORKTREE_FIELD]
     if not isinstance(prop, dict) or prop.get("type") != "checkbox" or not isinstance(prop.get("checkbox"), bool):
         raise ValueError(f"项目表字段 {PROJECTS_WORKTREE_FIELD} 必须为 checkbox")
-    return "worktree" if prop["checkbox"] else "direct"
+    return "worktree" if prop["checkbox"] else None
 
 
 def _read_body(notion, page_id, *, allow_images=False, start_index=1, source="body"):

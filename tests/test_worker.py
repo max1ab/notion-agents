@@ -21,7 +21,7 @@ from notion_agent.markdown import TIMELINE_SECTION_TITLE, heading_block, timelin
 from notion_agent.notion import (Notion, NotionError, NotionRequestRejected, CommentWriteUncertain,
                                  ExecutionWriteUncertain, PROJECTS_SCHEMA_TTL_SECONDS,
                                  READ_TIMEOUT_SECONDS, WRITE_TIMEOUT_SECONDS,
-                                 rich, text_of, value)
+                                 project_worktree_provider, rich, text_of, value)
 from notion_agent.runners import command, live_command, execute, parse_events, child_environment
 from notion_agent.store import Store, instance_lock
 from notion_agent.worker import (Worker, outcome, readable_answer, mentioned_agents, prompt_for,
@@ -448,9 +448,9 @@ class WorkerTests(unittest.IsolatedAsyncioTestCase):
     async def test_notion_worktree_checkbox_precedence_and_live_toggle_without_restart(self):
         created = self.enable_fake_worktrees(write_config=False)
         projects = self.relation_project()
-        # No .notion-agent.toml in repo, then an explicit direct file: Notion Worktree=True still wins.
+        # 1) Notion Worktree=True forces built-in worktree even when .notion-agent.toml sets direct.
         (self.root / ".notion-agent.toml").write_text('[workspace]\nprovider = "direct"\n')
-        projects["project-1"]["workspace_provider"] = "worktree"
+        projects["project-1"]["worktree"] = True
 
         card2 = copy.deepcopy(self.notion.p)
         card2["id"] = "page-2"
@@ -476,9 +476,9 @@ class WorkerTests(unittest.IsolatedAsyncioTestCase):
             if worker.claim_notice_task:
                 await worker.claim_notice_task
 
-        # Toggle Worktree=False in Notion without restarting: overrides .notion-agent.toml worktree and runs serially.
+        # 2) Unchecking Worktree in Notion without restarting preserves .notion-agent.toml worktree.
         (self.root / ".notion-agent.toml").write_text('[workspace]\nprovider = "worktree"\n')
-        projects["project-1"]["workspace_provider"] = "direct"
+        projects["project-1"]["worktree"] = False
         card3 = copy.deepcopy(self.notion.p)
         card3["id"] = "page-3"
         card3["properties"]["状态"]["status"]["name"] = "待办"
@@ -496,27 +496,73 @@ class WorkerTests(unittest.IsolatedAsyncioTestCase):
 
         worker.runner = runner2
         await worker.scan(background=True)
-        self.assertEqual(len(worker.jobs), 1)
-        run3 = await asyncio.wait_for(started2.get(), 5)
-        self.assertEqual(run3["page_id"], "page-3")
-        self.assertEqual(run3["workspace_provider"], "direct")
-        self.assertIsNone(run3.get("workspace_branch"))
-        self.assertEqual(value(card4, "状态"), "待办")
-        self.assertEqual(len(created), 2)
         jobs = [job for _, job in worker.jobs.values()]
-        release2.set()
+        try:
+            runs2 = [await asyncio.wait_for(started2.get(), 5) for _ in range(2)]
+            self.assertEqual({r["page_id"] for r in runs2}, {"page-3", "page-4"})
+            self.assertEqual(len(created), 4)
+            self.assertTrue(all(r["workspace_provider"] == "worktree" for r in runs2))
+        finally:
+            release2.set()
+            await asyncio.gather(*jobs)
+            if worker.claim_notice_task:
+                await worker.claim_notice_task
+
+        # 3) Unchecked Worktree without .notion-agent.toml defaults to direct and runs serially.
+        (self.root / ".notion-agent.toml").unlink()
+        card5 = copy.deepcopy(card3)
+        card5["id"] = "page-5"
+        card5["properties"]["状态"]["status"]["name"] = "待办"
+        card5["properties"]["最近运行 ID"]["rich_text"] = []
+        card6 = copy.deepcopy(card5)
+        card6["id"] = "page-6"
+        self.notion.extra_pages.update({"page-5": card5, "page-6": card6})
+
+        started3, release3 = asyncio.Queue(), asyncio.Event()
+
+        async def runner3(config, run, store):
+            started3.put_nowait(run)
+            await release3.wait()
+            await self.fake_runner(config, run, store)
+
+        worker.runner = runner3
+        await worker.scan(background=True)
+        self.assertEqual(len(worker.jobs), 1)
+        run5 = await asyncio.wait_for(started3.get(), 5)
+        self.assertEqual(run5["page_id"], "page-5")
+        self.assertEqual(run5["workspace_provider"], "direct")
+        self.assertIsNone(run5.get("workspace_branch"))
+        self.assertEqual(value(card6, "状态"), "待办")
+        self.assertEqual(len(created), 4)
+        jobs = [job for _, job in worker.jobs.values()]
+        release3.set()
         await asyncio.gather(*jobs)
         if worker.claim_notice_task:
             await worker.claim_notice_task
 
-        # Removing the Notion Worktree field falls back to .notion-agent.toml (currently worktree).
-        projects["project-1"].pop("workspace_provider")
+        # 4) Missing Worktree field also reads .notion-agent.toml (worktree here).
+        (self.root / ".notion-agent.toml").write_text('[workspace]\nprovider = "worktree"\n')
+        projects["project-1"].pop("worktree")
         worker.runner = self.fake_runner
         await worker.scan()
-        run4, = self.store.history("page-4")
-        self.assertEqual(run4["workspace_provider"], "worktree")
-        self.assertTrue(run4.get("workspace_ready"))
-        self.assertEqual(len(created), 3)
+        run6, = self.store.history("page-6")
+        self.assertEqual(run6["workspace_provider"], "worktree")
+        self.assertTrue(run6.get("workspace_ready"))
+        self.assertEqual(len(created), 5)
+
+        # 5) Unchecked Worktree still rejects invalid .notion-agent.toml provider config.
+        projects["project-1"]["worktree"] = False
+        (self.root / ".notion-agent.toml").write_text('[workspace]\nprovider = "custom"\n')
+        card7 = copy.deepcopy(card5)
+        card7["id"] = "page-7"
+        card7["properties"]["状态"]["status"]["name"] = "待办"
+        card7["properties"]["最近运行 ID"]["rich_text"] = []
+        self.notion.extra_pages["page-7"] = card7
+        await worker.scan()
+        self.assertEqual(value(card7, "状态"), "草稿")
+        self.assertIn(".notion-agent.toml 的 workspace.provider 必须为 direct 或 worktree",
+                      value(card7, "运行摘要"))
+        self.assertEqual(len(created), 5)
         if worker.claim_notice_task:
             await worker.claim_notice_task
 
@@ -526,7 +572,7 @@ class WorkerTests(unittest.IsolatedAsyncioTestCase):
         created = self.enable_fake_worktrees(write_config=False)
         projects = self.relation_project()
         self.enable_claude()
-        projects["project-1"]["workspace_provider"] = "direct"
+        projects["project-1"]["worktree"] = False
 
         # Part A: Card 1 starts in direct mode with an automatic handoff to Claude.
         answers = [
@@ -545,7 +591,7 @@ class WorkerTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(first_direct["workspace_provider"], "direct")
 
         # Toggle Worktree=True before automatic handoff, comment follow-up, and restart.
-        projects["project-1"]["workspace_provider"] = "worktree"
+        projects["project-1"]["worktree"] = True
         await worker.scan()  # Runs automatic @claude handoff on Card 1
         handoff_direct = self.store.history("page-1")[-1]
         self.assertEqual(handoff_direct["agent"], "Claude Code")
@@ -582,7 +628,7 @@ class WorkerTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(created), 1)
 
         # Toggle Worktree=False before automatic handoff, comment follow-up, and restart on Card 2.
-        projects["project-1"]["workspace_provider"] = "direct"
+        projects["project-1"]["worktree"] = False
         await worker.scan()  # Runs automatic @claude handoff on Card 2
         handoff_wt = self.store.history("page-2")[-1]
         self.assertEqual(handoff_wt["agent"], "Claude Code")
@@ -612,7 +658,7 @@ class WorkerTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(restarted_wt["resume_session_id"], "session-Codex")
         self.assertEqual(len(created), 1)
 
-        # Meanwhile a brand-new Card 3 after toggling Worktree=False runs in direct mode.
+        # Meanwhile a brand-new Card 3 after toggling Worktree=False (with no .notion-agent.toml) runs in direct mode.
         card3 = copy.deepcopy(card2)
         card3["id"] = "page-3"
         card3["properties"]["状态"]["status"]["name"] = "待办"
@@ -623,6 +669,39 @@ class WorkerTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(card3_run["workspace_provider"], "direct")
         self.assertIsNone(card3_run.get("workspace_branch"))
         self.assertEqual(len(created), 1)
+
+        # Part C: Card 4 starts via .notion-agent.toml worktree while Worktree=False; changing .notion-agent.toml
+        # to direct later still keeps Card 4 bound to its worktree on follow-up.
+        (self.root / ".notion-agent.toml").write_text('[workspace]\nprovider = "worktree"\n')
+        card4 = copy.deepcopy(card2)
+        card4["id"] = "page-4"
+        card4["properties"]["状态"]["status"]["name"] = "待办"
+        card4["properties"]["最近运行 ID"]["rich_text"] = []
+        self.notion.extra_pages["page-4"] = card4
+        await worker.scan()
+        card4_first, = self.store.history("page-4")
+        self.assertEqual(card4_first["workspace_provider"], "worktree")
+        self.assertTrue(card4_first["workspace_ready"])
+        self.assertEqual(len(created), 2)
+
+        (self.root / ".notion-agent.toml").write_text('[workspace]\nprovider = "direct"\n')
+        card4_comments = [{
+            "id": "wt-toml-followup-1",
+            "created_time": "2099-01-01T08:05:00Z",
+            "discussion_id": "thread-wt-4",
+            "created_by": {"id": "user-1", "type": "person"},
+            "rich_text": rich("@codex 本地改回 direct 后继续"),
+        }]
+        self.notion.list_comments = lambda pid: (
+            card4_comments if pid == "page-4" else (card2_comments if pid == "page-2" else original_list_comments(pid))
+        )
+        await worker.scan()
+        card4_followup = self.store.history("page-4")[-1]
+        self.assertEqual(card4_followup["workspace_provider"], "worktree")
+        self.assertEqual(card4_followup["workspace"], card4_first["workspace"])
+        self.assertEqual(card4_followup["workspace_branch"], card4_first["workspace_branch"])
+        self.assertEqual(card4_followup["resume_session_id"], "session-Codex")
+        self.assertEqual(len(created), 2)
         if worker.claim_notice_task:
             await worker.claim_notice_task
 
@@ -631,7 +710,7 @@ class WorkerTests(unittest.IsolatedAsyncioTestCase):
                               ("2026-12-01T00:00:00+00:00",))
         created = self.enable_fake_worktrees(write_config=False)
         projects = self.relation_project()
-        projects["project-1"]["workspace_provider"] = "direct"
+        projects["project-1"]["worktree"] = False
 
         # Card 1 binds to direct mode.
         worker = self.worker()
@@ -640,7 +719,7 @@ class WorkerTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(direct_first["workspace_provider"], "direct")
 
         # Toggle Worktree=True. Start Card 2 (worktree) and Card 3 (worktree), while Card 1 has a pending @codex comment.
-        projects["project-1"]["workspace_provider"] = "worktree"
+        projects["project-1"]["worktree"] = True
         card2 = copy.deepcopy(self.notion.p)
         card2["id"] = "page-2"
         card2["properties"]["状态"]["status"]["name"] = "待办"
@@ -695,7 +774,7 @@ class WorkerTests(unittest.IsolatedAsyncioTestCase):
 
         # Third: Toggle Worktree=False. Card 2 & Card 3 (both worktree-bound) can still run concurrently,
         # while a new direct Card 4 MUST wait!
-        projects["project-1"]["workspace_provider"] = "direct"
+        projects["project-1"]["worktree"] = False
         card4 = copy.deepcopy(card2)
         card4["id"] = "page-4"
         card4["properties"]["状态"]["status"]["name"] = "待办"
@@ -752,7 +831,7 @@ class WorkerTests(unittest.IsolatedAsyncioTestCase):
             "id": "c-p1-moved-root", "created_time": "2026-12-16T08:30:00Z", "discussion_id": "d-p1",
             "created_by": {"id": "u1", "type": "person"}, "rich_text": rich("@codex 目录已改"),
         }]
-        projects["project-1"]["workspace_provider"] = "worktree"
+        projects["project-1"]["worktree"] = True
         await bg_worker.scan()
         joined = "\n".join(self.notion.comments.values())
         self.assertIn("本卡已绑定 worktree，项目或工作区目录已变化", joined)
@@ -763,24 +842,32 @@ class WorkerTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_worktree_toggle_mid_run_same_minute_edit_and_prelaunch_retry(self):
         projects = self.relation_project()
-        projects["project-1"]["workspace_provider"] = "direct"
+        projects["project-1"]["worktree"] = False
 
-        # 1) Same-minute Worktree toggle between refresh_projects and accept project re-read skips turn.
+        # 1) Same-minute Worktree toggle between refresh_projects and accept project re-read skips turn (both directions).
         original_page = self.notion.page
-        def flipped_project_page(pid):
-            res = original_page(pid)
-            if pid == "project-1":
-                res["properties"]["Worktree"] = {"type": "checkbox", "checkbox": True}
-            return res
+        def flipped_project_page(target):
+            def _page(pid):
+                res = original_page(pid)
+                if pid == "project-1":
+                    res["properties"]["Worktree"] = {"type": "checkbox", "checkbox": target}
+                return res
+            return _page
 
         worker = self.worker()
-        with patch.object(self.notion, "page", side_effect=flipped_project_page):
+        with patch.object(self.notion, "page", side_effect=flipped_project_page(True)):
+            await worker.scan()
+        self.assertEqual(self.calls, 0)
+        self.assertEqual(value(self.notion.p, "状态"), "待办")
+
+        projects["project-1"]["worktree"] = True
+        with patch.object(self.notion, "page", side_effect=flipped_project_page(False)):
             await worker.scan()
         self.assertEqual(self.calls, 0)
         self.assertEqual(value(self.notion.p, "状态"), "待办")
 
         # 2) Prelaunch worktree failure (non-Git directory) does not bind card; unchecking Worktree lets retry succeed.
-        projects["project-1"]["workspace_provider"] = "worktree"
+        projects["project-1"]["worktree"] = True
         with patch("notion_agent.workspace._git", side_effect=ValueError("启用 worktree 的项目需要将本机目录配置为 Git 仓库根目录")):
             await worker.scan()
         failed_run, = self.store.history("page-1")
@@ -788,7 +875,7 @@ class WorkerTests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(failed_run.get("workspace_ready"))
         self.assertEqual(self.calls, 0)
 
-        projects["project-1"]["workspace_provider"] = "direct"
+        projects["project-1"]["worktree"] = False
         self.incoming("@codex 取消 worktree 后重试", "retry-after-prelaunch")
         await worker.scan()
         retried_run = self.store.history("page-1")[-1]
@@ -799,7 +886,7 @@ class WorkerTests(unittest.IsolatedAsyncioTestCase):
 
         # 3) Toggling Worktree while a run is executing does not break route_matches or delivery.
         async def toggle_mid_run(config, run, store):
-            projects["project-1"]["workspace_provider"] = "worktree"
+            projects["project-1"]["worktree"] = True
             await self.fake_runner(config, run, store)
 
         worker.runner = toggle_mid_run
@@ -2830,20 +2917,31 @@ sys.exit(1)
         self.notion.p["properties"].pop("执行机器", None)
         remote = {"project-1": {"name": "demo", "path": str(self.root), "machine_id": "test-machine",
                                 "notion_page_id": "project-1", "notion_last_edited_time": "v1"}}
-        self.notion.projects = lambda source, machine, by_id=False: copy.deepcopy(remote)
+        def project_properties(entry):
+            props = {
+                "项目": {"type": "title", "title": rich(entry["name"])},
+                "执行机器": {"type": "rich_text", "rich_text": rich(entry["machine_id"])},
+                "本机目录": {"type": "rich_text", "rich_text": rich(entry["path"])},
+            }
+            if "worktree" in entry:
+                props["Worktree"] = {"type": "checkbox", "checkbox": entry["worktree"]}
+            return props
+        def load_projects(source, machine, by_id=False):
+            loaded = {}
+            for pid, entry in remote.items():
+                item = {k: v for k, v in copy.deepcopy(entry).items() if k != "worktree"}
+                wp = project_worktree_provider(project_properties(entry))
+                if wp is not None:
+                    item["workspace_provider"] = wp
+                loaded[pid] = item
+            return loaded
+        self.notion.projects = load_projects
         original_page = self.notion.page
         original_body = self.notion.body
         def project_page(id):
             if id != "project-1":
                 return original_page(id)
-            props = {
-                "项目": {"type": "title", "title": rich(remote[id]["name"])},
-                "执行机器": {"type": "rich_text", "rich_text": rich(remote[id]["machine_id"])},
-                "本机目录": {"type": "rich_text", "rich_text": rich(remote[id]["path"])},
-            }
-            if "workspace_provider" in remote[id]:
-                props["Worktree"] = {"type": "checkbox", "checkbox": remote[id]["workspace_provider"] == "worktree"}
-            return {"last_edited_time": remote[id]["notion_last_edited_time"], "properties": props}
+            return {"last_edited_time": remote[id]["notion_last_edited_time"], "properties": project_properties(remote[id])}
         self.notion.page = project_page
         self.notion.body = lambda id: "项目指令" if id == "project-1" else original_body(id)
         return remote
@@ -5129,7 +5227,7 @@ class UnitTests(unittest.TestCase):
         with patch("notion_agent.notion.monotonic", return_value=100.0):
             parsed = notion.projects("src", "mac", by_id=True)
             self.assertEqual(parsed["r1"]["workspace_provider"], "worktree")
-            self.assertEqual(parsed["r2"]["workspace_provider"], "direct")
+            self.assertNotIn("workspace_provider", parsed["r2"])
 
             # Live row type mismatch caught immediately even while schema cache is warm.
             mode[0] = "bad_row"
@@ -5150,20 +5248,33 @@ class UnitTests(unittest.TestCase):
             root = Path(td)
             repo = root / "repo"
             repo.mkdir()
+            checked = {**parsed["r1"], "path": str(repo)}
+            unchecked = {**parsed["r2"], "path": str(repo)}
+            missing_col = {**legacy["r0"], "path": str(repo)}
+
+            # Unconfigured repo (no file or unset workspace.provider) defaults to direct when Worktree is unchecked or absent.
+            self.assertEqual(workspace.plan(unchecked, root / "state", "p1")["workspace_provider"], "direct")
+            self.assertEqual(workspace.plan(missing_col, root / "state", "p1")["workspace_provider"], "direct")
+            (repo / ".notion-agent.toml").write_text("[workspace]\n")
+            self.assertEqual(workspace.plan(unchecked, root / "state", "p1")["workspace_provider"], "direct")
+
+            # Unchecked or missing Worktree column preserves .notion-agent.toml worktree.
             (repo / ".notion-agent.toml").write_text('[workspace]\nprovider = "worktree"\n')
-            # Local project without workspace_provider uses .notion-agent.toml.
             self.assertEqual(workspace.plan({"path": str(repo)}, root / "state", "p1")["workspace_provider"], "worktree")
-            # Notion Worktree=False overrides .notion-agent.toml worktree.
-            self.assertEqual(
-                workspace.plan({"path": str(repo), "workspace_provider": "direct"}, root / "state", "p1")["workspace_provider"],
-                "direct",
-            )
+            self.assertEqual(workspace.plan(unchecked, root / "state", "p1")["workspace_provider"], "worktree")
+            self.assertEqual(workspace.plan(missing_col, root / "state", "p1")["workspace_provider"], "worktree")
+
             # Notion Worktree=True overrides .notion-agent.toml direct.
             (repo / ".notion-agent.toml").write_text('[workspace]\nprovider = "direct"\n')
-            self.assertEqual(
-                workspace.plan({"path": str(repo), "workspace_provider": "worktree"}, root / "state", "p1")["workspace_provider"],
-                "worktree",
-            )
+            self.assertEqual(workspace.plan(checked, root / "state", "p1")["workspace_provider"], "worktree")
+            self.assertEqual(workspace.plan(unchecked, root / "state", "p1")["workspace_provider"], "direct")
+
+            # Invalid .notion-agent.toml and invalid workspace_provider continue to raise ValueError.
+            (repo / ".notion-agent.toml").write_text('[workspace]\nprovider = "custom"\n')
+            with self.assertRaisesRegex(ValueError, r"\.notion-agent\.toml 的 workspace\.provider 必须为 direct 或 worktree"):
+                workspace.plan(unchecked, root / "state", "p1")
+            with self.assertRaisesRegex(ValueError, "项目配置的 workspace_provider 必须为 direct 或 worktree"):
+                workspace.plan({"path": str(repo), "workspace_provider": "custom"}, root / "state", "p1")
 
         board_snapshot = json.loads((Path(__file__).resolve().parent.parent / "notion" / "board.json").read_text())
         self.assertEqual(
