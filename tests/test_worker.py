@@ -1243,8 +1243,6 @@ else:
 
     async def test_claude_to_codex_return_result_only(self):
         self.enable_claude()
-        self.notion.p["properties"]["允许 Agent 转派"] = {"type": "checkbox", "checkbox": False}
-        self.notion.p["properties"]["禁用 Agent 转派"] = {"type": "checkbox", "checkbox": False}
         self.notion.p["properties"]["执行 Agent"]["select"]["name"] = "Claude Code"
         async def research(config, run, store):
             await self.fake_runner(config, run, store)
@@ -1271,7 +1269,7 @@ else:
         self.assertEqual([r["agent"] for r in self.store.all()[6:]], ["Claude Code", "Codex"])
         self.assertTrue(all("automatic" not in r for r in self.store.all()[6:]))
 
-    async def test_disabled_card_blocks_automatic_handoffs_but_accepts_manual_mentions(self):
+    async def test_legacy_delegation_checkboxes_are_ignored_and_handoffs_stay_enabled(self):
         self.enable_claude()
         props = self.notion.p["properties"]
         for fields in (
@@ -1284,25 +1282,11 @@ else:
             props.pop("允许 Agent 转派", None)
             props.update(fields)
             self.notion.update("page-1", status="待办")
-            await Worker(self.config, self.notion, self.store, self.delegate).scan()
+            worker = Worker(self.config, self.notion, self.store, self.delegate)
+            await worker.scan()
             await self.worker().scan()
-        self.assertEqual(self.calls, 3)
-        self.assertFalse(any(r.get("actions") for r in self.store.all()))
-        self.incoming("@claude 手动审查")
-        await self.worker().scan()
-        self.assertEqual([r["agent"] for r in self.store.all()], ["Codex"] * 3 + ["Claude Code"])
-
-    async def test_revocation_stops_pending_dispatch_even_after_restart(self):
-        self.enable_claude()
-        await Worker(self.config, self.notion, self.store, self.delegate).scan()
-        opt_out = {"type": "checkbox", "checkbox": True}
-        self.notion.p["properties"]["禁用 Agent 转派"] = opt_out
-        await self.worker().scan()
-        self.restart()
-        opt_out["checkbox"] = False
-        await self.worker().scan()
-        self.assertEqual(self.calls, 1)
-        self.assertIn("已关闭转派", "".join(self.notion.comments.values()))
+        self.assertEqual([r["agent"] for r in self.store.all()], ["Codex", "Claude Code"] * 3)
+        self.assertEqual([r.get("automatic", {}).get("kind") for r in self.store.all()], [None, "派单"] * 3)
 
     async def test_unavailable_target_leaves_manual_takeover(self):
         self.enable_claude()
@@ -1325,16 +1309,6 @@ else:
         self.assertIn("自动派单失败：会话无法恢复", self.notion.timeline_text())
         self.assertEqual(value(self.notion.p, "状态"), "需处理")
         self.assertEqual(value(self.notion.p, "最近运行 ID"), self.store.all()[-1]["id"])
-
-    async def test_callback_also_checks_checkbox(self):
-        self.enable_claude()
-        worker = Worker(self.config, self.notion, self.store, self.delegate)
-        await worker.scan()
-        await worker.scan()
-        self.notion.p["properties"]["禁用 Agent 转派"] = {"type": "checkbox", "checkbox": True}
-        await worker.scan()
-        self.assertEqual(self.calls, 2)
-        self.assertIn("自动续跑停止", "".join(self.notion.comments.values()))
 
     async def test_only_final_addressed_request_dispatches(self):
         self.enable_claude()
@@ -1505,9 +1479,10 @@ else:
         self.incoming("@codex 机器人输出", "bot", bot=True)
         await worker.scan(background=True)
         await worker.scan(background=True)
-        self.assertEqual(offers, ["@codex 修正甲"])
-        self.assertEqual([(item["comment"]["id"], item["status"]) for item in self.store.steers()], [("own", "steered")])
-        self.assertEqual(sum("补充已送入当前轮" in text for text in self.notion.comments.values()), 1)
+        self.assertEqual(offers, ["@codex 修正甲", "@codex 机器人输出"])
+        self.assertEqual([(item["comment"]["id"], item["status"]) for item in self.store.steers()],
+                         [("own", "steered"), ("bot", "steered")])
+        self.assertEqual(sum("补充已送入当前轮" in text for text in self.notion.comments.values()), 2)
         self.assertEqual(len(worker.jobs), 1)
         job = next(iter(worker.jobs.values()))[1]
         release.set()
@@ -1518,7 +1493,7 @@ else:
         self.restart()
         await self.worker().scan()
         self.assertEqual(self.calls, 1)
-        self.assertEqual(sum("补充已送入当前轮" in text for text in self.notion.comments.values()), 1)
+        self.assertEqual(sum("补充已送入当前轮" in text for text in self.notion.comments.values()), 2)
 
     async def test_steer_after_turn_ends_resumes_original_once(self):
         worker = self.worker()
@@ -2387,13 +2362,31 @@ sys.exit(1)
         self.assertEqual(self.calls, 5)
         self.assertEqual(scanned_ids, [])
 
-    async def test_bot_and_pre_activation_comments_never_trigger(self):
-        self.notion.update("page-1", status="草稿")
-        self.incoming("@codex 旧指令", created="2020-01-01T00:00:00Z")
-        self.incoming("@codex 自动回复", "bot-comment", bot=True)
+    async def test_pre_activation_comments_never_trigger_while_bot_comments_dispatch(self):
+        self.notion.update("page-1", status="待我验收")
+        self.incoming("@codex 旧指令", "pre-activation", created="2020-01-01T00:00:00Z")
         await self.worker().scan()
         self.assertEqual(self.calls, 0)
         self.assertFalse(self.store.all())
+
+        self.incoming("@codex Review 本次改动", "bot-comment", bot=True)
+        await self.worker().scan()
+        self.assertEqual(self.calls, 1)
+        self.assertEqual(self.store.all()[0]["trigger"]["id"], "bot-comment")
+        await self.worker().scan()
+        self.assertEqual(self.calls, 1)
+
+        self.config.agents["Claude Code"]["enabled"] = False
+        self.incoming("@claude 审查一下", "bot-disabled", bot=True)
+        await self.worker().scan()
+        self.assertEqual(self.calls, 1)
+        self.assertIn("Claude Code 暂未接单：Agent 未启用", "".join(self.notion.comments.values()))
+
+        self.notion.update("page-1", status="完成")
+        self.incoming("@codex 关闭后不再触发", "bot-closed", bot=True)
+        await self.worker().scan()
+        self.assertEqual(self.calls, 1)
+        self.assertFalse(self.store.triggered("page-1", "bot-closed", "Codex"))
 
     async def test_person_attributed_service_reply_never_triggers_after_restart(self):
         await self.worker().scan()
@@ -2983,7 +2976,6 @@ sys.exit(1)
         parent["id"] = "parent"
         parent["url"] = "https://www.notion.so/parent-link"
         parent["properties"]["任务"]["title"] = rich("直接父卡标题")
-        parent["properties"]["禁用 Agent 转派"] = {"type": "checkbox", "checkbox": True}
         for card, ancestor in ((parent, root), (child, parent)):
             card["properties"]["父项目"] = {"type": "relation", "relation": [{"id": ancestor["id"]}]}
             card["properties"]["项目"]["relation"] = []
@@ -3038,7 +3030,6 @@ sys.exit(1)
         for run, expected in zip(runs, ("直接父卡正文", "父卡修订正文")):
             snap = run["snapshot"]
             self.assertEqual((snap["agent"], snap["kind"], snap["project"]), ("Claude Code", "代码", "project-1"))
-            self.assertTrue(snap["delegation_allowed"])
             directory = Path(run["run_dir"])
             self.assertEqual(json.loads((directory / "snapshot.json").read_text())["snapshot"], snap)
             prompt = (directory / "prompt.txt").read_text()
@@ -4743,6 +4734,11 @@ class UnitTests(unittest.TestCase):
         schema["执行人"]["type"] = "rich_text"
         with self.assertRaisesRegex(ValueError, "执行人 需要 select"):
             notion.check_schema()
+        schema["执行人"]["type"] = "select"
+        schema.pop("禁用 Agent 转派", None)
+        notion.check_schema()
+        schema["禁用 Agent 转派"] = {"type": "number"}
+        notion.check_schema()
 
     def test_subitem_query_finds_blank_project_children_for_dispatch_and_comments(self):
         notion = Notion("fake", "tasks")

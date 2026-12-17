@@ -197,22 +197,12 @@ def checked(page, name):
     return prop.get("type") == "checkbox" and prop.get("checkbox") is True
 
 
-def delegation_allowed(page):
-    props = page.get("properties", {})
-    if "禁用 Agent 转派" in props:
-        opt_out = props["禁用 Agent 转派"]
-        return opt_out.get("type") == "checkbox" and opt_out.get("checkbox") is False
-    if "允许 Agent 转派" in props:
-        return checked(page, "允许 Agent 转派")
-    return True
-
-
 def task_snapshot(page, body):
     return {**({"parent": page["direct_parent"]} if "direct_parent" in page else {}),
             "title": value(page, "任务"), "body": body,
             "machine": "" if page.get("properties", {}).get("项目", {}).get("type") == "relation" else value(page, "执行机器"),
             "disable_memory": checked(page, "禁用记忆"),
-            "delegation_allowed": delegation_allowed(page), "agent": assignee(page), "project": project_key(page),
+            "agent": assignee(page), "project": project_key(page),
             "project_type": page.get("properties", {}).get("项目", {}).get("type"), "kind": value(page, "类型"),
             "edited": page.get("last_edited_time"), "previous_run_id": value(page, "最近运行 ID")}
 
@@ -273,10 +263,9 @@ Notion issue：https://www.notion.so/{run['page_id'].replace('-', '')}
             caption = f" | 图注: {item['caption']}" if item.get("caption") else ""
             lines.append(f"{item['index']}. [{source}] 块ID: {item['block_id']}{caption}")
         prompt += "\n".join(lines) + "\n"
-    if task.get("delegation_allowed"):
-        aliases = "@codex、@claude 或 @agy" if agy_enabled else "@codex 或 @claude"
-        prompt += ("\n本卡允许 Agent 转派。如有明确的交办，在可见回复的最后单独写一行 "
-                   f"{aliases} 加具体要求，随后照常输出验收 JSON。\n")
+    aliases = "@codex、@claude 或 @agy" if agy_enabled else "@codex 或 @claude"
+    prompt += ("\n本卡允许 Agent 转派。如有明确的交办，在可见回复的最后单独写一行 "
+               f"{aliases} 加具体要求，随后照常输出验收 JSON。\n")
     if run.get("automatic"):
         action = run["automatic"]
         prompt += ("\n--- 本轮自动" + action["kind"] + " ---\n"
@@ -338,7 +327,7 @@ def readable_answer(answer):
 
 
 def delegation_request(run, answer):
-    if not run["snapshot"].get("delegation_allowed") or not answer:
+    if not answer:
         return []
     line = answer.splitlines()[-1]
     match = re.fullmatch(rf"@({AGENT_ALIAS_PATTERN})[ \t]+(\S.*)", line, re.I)
@@ -1032,8 +1021,6 @@ class Worker:
             if (not self.route_matches(raw_page, source) or
                     not workspace.same_workspace(source, planned)):
                 raise ValueError("项目路由或目录已变化")
-            if not snapshot["delegation_allowed"]:
-                raise ValueError("此卡已关闭转派")
         previous = next(
             (
                 r for r in reversed(history)
@@ -1218,8 +1205,6 @@ class Worker:
         if (value(page, "最近运行 ID") != run["id"] or value(page, "状态") != "执行中"
                 or not self.route_matches(page, run)):
             return "核对 Notion 路由与任务状态"
-        if run.get("automatic") and not delegation_allowed(page):
-            return "核对转派权限（任务已关闭转派）"
         return None
 
     async def prepare_worktree(self, run, config):
@@ -1684,8 +1669,7 @@ class Worker:
                 continue
             text = text_of(comment.get("rich_text", []))
             instruction = re.sub(rf"(?<![A-Za-z0-9_@])@({AGENT_ALIAS_PATTERN})(?![A-Za-z0-9_-])", "", text, flags=re.I)
-            if (not instruction.strip() or agent not in mentioned_agents(text) or
-                    await asyncio.to_thread(self.notion.comment_author_is_bot, comment)):
+            if not instruction.strip() or agent not in mentioned_agents(text):
                 continue
             key = (comment["id"], agent)
             item = known.get(key)
@@ -1846,7 +1830,7 @@ class Worker:
             if reopen_cutoff is not None and created < reopen_cutoff:
                 continue
             agents = mentioned_agents(text_of(comment.get("rich_text", [])))
-            if not agents or self.notion.comment_author_is_bot(comment):
+            if not agents:
                 continue
             if comment["id"] not in visible_ids:
                 agents = [agent for agent in agents if (comment["id"], agent) in steers]
