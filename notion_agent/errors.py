@@ -443,7 +443,7 @@ def _classify_prelaunch(run: dict) -> RunFailure:
         next_step = f"确认服务恢复后用 {mention} 重试。"
     elif "派单条件变化" in raw_error:
         code, msg = "launch_failed", "启动前派单条件已变化，未启动 Agent"
-        next_step = f"核对状态、路由或转派权限后用 {mention} 重试。"
+        next_step = f"核对状态或路由后用 {mention} 重试。"
     else:
         code, msg = "launch_failed", f"{step}失败"
         next_step = f"修正「{step}」环节后，新增评论用 {mention} 重试。"
