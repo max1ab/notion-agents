@@ -6,6 +6,7 @@ import inspect
 import logging
 from datetime import datetime, timedelta, timezone
 
+from .harness_display import delivery_flow_stage, sync_run_workflow_history
 from .lifecycle import CLOSED_STATUSES, is_closed_status
 from .notion import (
     CommentWriteUncertain,
@@ -226,7 +227,9 @@ class Delivery:
             return
         delivered_at = self._now()
         summary = format_final_summary(run, delivered_at)
-        self.notion.update(run["page_id"], status=run["target_status"], summary=summary)
+        stage = delivery_flow_stage(run)
+        self.notion.update(run["page_id"], status=run["target_status"], summary=summary,
+                           **({"flow_stage": stage} if stage is not None else {}))
         self.complete(run, delivered_at=delivered_at)
         log.info("交付 %s -> %s", run["id"], run["target_status"])
 
@@ -269,7 +272,9 @@ class Delivery:
             return
         delivered_at = self._now()
         summary = format_final_summary(run, delivered_at)
-        self.notion.update(run["page_id"], status=run["target_status"], summary=summary)
+        stage = delivery_flow_stage(run)
+        self.notion.update(run["page_id"], status=run["target_status"], summary=summary,
+                           **({"flow_stage": stage} if stage is not None else {}))
         self.complete(run, delivered_at=delivered_at)
         log.info("评论交付 %s -> %s", run["id"], run["target_status"])
 
@@ -388,9 +393,19 @@ class Delivery:
             run.update(phase="hold", error="交付期间路由或状态变化，请人工对账")
             self.store.put(run)
             return
+        try:
+            sync_run_workflow_history(self.notion, self.store, run)
+        except TimelineWriteUncertain as error:
+            run["timeline_uncertain"] = str(error)
+            run["delivery_error"] = f"{type(error).__name__}: {error}"
+            self.store.put(run)
+            self.handoff_timeline_uncertain(run)
+            return
         delivered_at = self._now()
         summary = format_final_summary(run, delivered_at)
-        self.notion.update(run["page_id"], status=run["target_status"], summary=summary)
+        stage = delivery_flow_stage(run)
+        self.notion.update(run["page_id"], status=run["target_status"], summary=summary,
+                           **({"flow_stage": stage} if stage is not None else {}))
         should_notify = self._prepare_reply_notice(run, page)
         self.complete(run, delivered_at=delivered_at, reply_notice=should_notify)
         log.info("正文交付 %s -> %s", run["id"], run["target_status"])

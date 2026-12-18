@@ -17,7 +17,12 @@ from unittest.mock import patch
 
 from notion_agent import cli, workspace
 from notion_agent.config import initial, load, save
-from notion_agent.markdown import TIMELINE_SECTION_TITLE, heading_block, timeline_entry_block
+from notion_agent.harness_display import (
+    FLOW_STAGE_PROPERTY,
+    WORKFLOW_HISTORY_SECTION_TITLE,
+    WORKFLOW_WAITING_PREFIX,
+)
+from notion_agent.markdown import TIMELINE_SECTION_TITLE, heading_block, paragraph_block, timeline_entry_block
 from notion_agent.notion import (Notion, NotionError, NotionRequestRejected, CommentWriteUncertain,
                                  ExecutionWriteUncertain, PROJECTS_SCHEMA_TTL_SECONDS,
                                  READ_TIMEOUT_SECONDS, WRITE_TIMEOUT_SECONDS,
@@ -50,6 +55,9 @@ class FakeNotion:
         self.fail_delivery_once = False
         self.body_text = "请输出测试报告，验收：给出结论。"
         self.writes = []
+        self.flow_stage_writes = []
+        self.flow_stage_enabled = True
+        self.fail_workflow_history_once = False
         self.timing_writes = []
         self.execution_records = {}
         self.execution_writes = []
@@ -112,12 +120,16 @@ class FakeNotion:
     def body(self, _):
         return self.body_text
 
-    def update(self, page_id, status=None, run_id=None, summary=None):
+    def update(self, page_id, status=None, run_id=None, summary=None, flow_stage=None):
         self.writes.append((status, run_id, summary))
+        if flow_stage is not None and self.flow_stage_enabled:
+            self.flow_stage_writes.append((page_id, flow_stage))
         for key, val in (("状态", status), ("最近运行 ID", run_id), ("运行摘要", summary)):
             if val is not None:
                 t = "status" if key == "状态" else "rich_text"
                 self.card(page_id)["properties"][key] = {"type": t, t: {"name": val} if t == "status" else rich(val)}
+        if flow_stage is not None and self.flow_stage_enabled:
+            self.card(page_id)["properties"][FLOW_STAGE_PROPERTY] = {"type": "rich_text", "rich_text": rich(flow_stage)}
 
     def result_chunk(self, page_id, marker, text):
         self.blocks.setdefault(marker, text)
@@ -170,11 +182,78 @@ class FakeNotion:
 
     def ensure_timeline_section(self, page_id):
         for blk in self.page_blocks.get(page_id, []):
-            if blk["type"] == "heading_2":
+            if (blk["type"] == "heading_2"
+                    and text_of(blk["heading_2"].get("rich_text", [])) == TIMELINE_SECTION_TITLE):
                 return blk["id"]
         return self._materialize_blocks(
             page_id, [heading_block(2, TIMELINE_SECTION_TITLE, toggleable=True)]
         )[0]
+
+    def ensure_workflow_history_section(self, page_id, *, operation=None, persist=None):
+        if operation is not None and operation.get("section_id"):
+            return operation["section_id"]
+        for blk in self.page_blocks.get(page_id, []):
+            if (blk["type"] == "heading_2"
+                    and text_of(blk["heading_2"].get("rich_text", [])) == WORKFLOW_HISTORY_SECTION_TITLE):
+                if operation is not None and persist is not None:
+                    operation["section_id"] = blk["id"]
+                    persist()
+                return blk["id"]
+        section_id = self._materialize_blocks(
+            page_id, [heading_block(2, WORKFLOW_HISTORY_SECTION_TITLE, toggleable=True)]
+        )[0]
+        if operation is not None and persist is not None:
+            operation["section_id"] = section_id
+            persist()
+        return section_id
+
+    def sync_workflow_history_entry(self, page_id, entry_line, waiting_line, operation, persist):
+        if operation.get("entry_written") and operation.get("waiting_text") == waiting_line:
+            return
+        if self.fail_workflow_history_once:
+            self.fail_workflow_history_once = False
+            raise NotionError("workflow history write lost")
+        section_id = self.ensure_workflow_history_section(page_id, operation=operation, persist=persist)
+        existing = self.page_blocks.setdefault(section_id, [])
+        entry_block = paragraph_block(entry_line, color="default", parse_md=False)
+        waiting_block = paragraph_block(waiting_line, color="gray", parse_md=False) if waiting_line else None
+        if not operation.get("entry_written"):
+            if (existing and existing[-1]["type"] == "paragraph"
+                    and text_of(existing[-1]["paragraph"].get("rich_text", [])).startswith(WORKFLOW_WAITING_PREFIX)):
+                existing[-1]["paragraph"] = copy.deepcopy(entry_block["paragraph"])
+                operation["entry_block_id"] = existing[-1]["id"]
+                operation["entry_written"] = True
+                persist()
+            else:
+                created = self._materialize_blocks(section_id, [entry_block])
+                operation["entry_block_id"] = created[0]
+                operation["entry_written"] = True
+                persist()
+        if waiting_block is None or operation.get("waiting_text") == waiting_line:
+            return
+        entry_block_id = operation.get("entry_block_id")
+        if (existing and existing[-1]["id"] != entry_block_id
+                and existing[-1]["type"] == "paragraph"
+                and text_of(existing[-1]["paragraph"].get("rich_text", [])).startswith(WORKFLOW_WAITING_PREFIX)):
+            existing[-1]["paragraph"] = copy.deepcopy(waiting_block["paragraph"])
+            operation["waiting_block_id"] = existing[-1]["id"]
+            operation["waiting_text"] = waiting_line
+            persist()
+            return
+        created = self._materialize_blocks(section_id, [waiting_block])
+        operation["waiting_block_id"] = created[0]
+        operation["waiting_text"] = waiting_line
+        persist()
+
+    def workflow_history_lines(self, page_id="page-1"):
+        for blk in self.page_blocks.get(page_id, []):
+            if (blk["type"] == "heading_2"
+                    and text_of(blk["heading_2"].get("rich_text", [])) == WORKFLOW_HISTORY_SECTION_TITLE):
+                return [
+                    text_of(child.get(child["type"], {}).get("rich_text", []))
+                    for child in self.page_blocks.get(blk["id"], [])
+                ]
+        return []
 
     def append_timeline_entry(self, section_id, author, meta, text, operation, persist):
         if operation.get("written"):

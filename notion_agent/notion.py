@@ -13,6 +13,11 @@ import urllib.error
 import urllib.parse
 import urllib.request
 
+from .harness_display import (
+    FLOW_STAGE_PROPERTY,
+    WORKFLOW_HISTORY_SECTION_TITLE,
+    WORKFLOW_WAITING_PREFIX,
+)
 from .images import (
     ImageDownloadError,
     ImageError,
@@ -20,7 +25,7 @@ from .images import (
     format_image_placeholder,
     image_label,
 )
-from .markdown import TIMELINE_SECTION_TITLE, heading_block, timeline_entry_block
+from .markdown import TIMELINE_SECTION_TITLE, heading_block, paragraph_block, timeline_entry_block
 
 
 class NotionError(RuntimeError):
@@ -240,7 +245,11 @@ def _read_body(notion, page_id, *, allow_images=False, start_index=1, source="bo
             kind = block["type"]
             data = block.get(kind, {})
             text = text_of(data.get("rich_text", []))
-            if depth == 0 and notion.is_timeline_section(block):
+            if depth == 0 and (
+                notion.is_timeline_section(block)
+                or (callable(getattr(notion, "is_workflow_history_section", None))
+                    and notion.is_workflow_history_section(block))
+            ):
                 continue
             if kind == "toggle" and text.startswith("Agent result · "):
                 continue
@@ -292,6 +301,7 @@ class Notion:
         self.configured_parent_property = parent_property
         self.parent_property = None
         self.source = data_source_id
+        self.flow_stage_enabled = False
         self.last_request = 0.0
         self.request_lock = Lock()
 
@@ -367,6 +377,9 @@ class Notion:
             expected["执行机器"] = "select"
         if "禁用记忆" in schema:
             expected["禁用记忆"] = "checkbox"
+        self.flow_stage_enabled = schema.get(FLOW_STAGE_PROPERTY, {}).get("type") == "rich_text"
+        if FLOW_STAGE_PROPERTY in schema:
+            expected[FLOW_STAGE_PROPERTY] = "rich_text"
         errors = [f"{key} 需要 {kind}" for key, kind in expected.items() if schema.get(key, {}).get("type") != kind]
         options = {x["name"] for x in schema.get("状态", {}).get("status", {}).get("options", [])}
         errors += [f"缺少状态：{name}" for name in ("草稿", "待办", "执行中", "待我验收", "完成", "需处理") if name not in options]
@@ -763,6 +776,226 @@ class Notion:
                 and text_of(data.get("rich_text", [])) == TIMELINE_SECTION_TITLE
                 and block.get("created_by", {}).get("id") == self.timeline_author_id())
 
+    def is_workflow_history_section(self, block):
+        data = block.get("heading_2", {})
+        return (block["type"] == "heading_2" and data.get("is_toggleable") is True
+                and text_of(data.get("rich_text", [])) == WORKFLOW_HISTORY_SECTION_TITLE
+                and block.get("created_by", {}).get("id") == self.timeline_author_id())
+
+    def is_workflow_waiting_block(self, block):
+        if block.get("type") != "paragraph":
+            return False
+        text = text_of(block.get("paragraph", {}).get("rich_text", []))
+        return text.startswith(WORKFLOW_WAITING_PREFIX)
+
+    def ensure_workflow_history_section(self, page_id, *, operation=None, persist=None):
+        if operation is not None and operation.get("section_id"):
+            return operation["section_id"]
+        section_state = None
+        if operation is not None and persist is not None:
+            candidate_state = operation.get("section_attempt")
+            if isinstance(candidate_state, dict):
+                section_state = candidate_state
+                _ensure_reconcile_due(section_state, "「流程历史」折叠区创建")
+        sections = [block for block in self.children(page_id) if self.is_workflow_history_section(block)]
+        if len(sections) > 1:
+            raise TimelineWriteUncertain("任务页存在多个「流程历史」折叠区，请人工核对")
+        if sections:
+            _remember_block_edited(self, sections[0])
+            if operation is not None and persist is not None:
+                operation.pop("section_attempt", None)
+                operation["section_id"] = sections[0]["id"]
+                persist()
+            return sections[0]["id"]
+        self.timeline_author_id()
+        if operation is not None and persist is not None:
+            prev_attempts = (
+                _advance_empty_reconcile(section_state, persist, "「流程历史」折叠区创建")
+                if section_state is not None else 0
+            )
+            operation["section_attempt"] = {
+                "write_attempts": prev_attempts + 1,
+                "reconcile_checks": 0,
+                "next_check_at": None,
+            }
+            persist()
+            try:
+                section_id = self.append_blocks(
+                    page_id, [heading_block(2, WORKFLOW_HISTORY_SECTION_TITLE, toggleable=True)]
+                )[0]
+            except NotionRequestRejected:
+                operation.pop("section_attempt", None)
+                persist()
+                raise
+            operation.pop("section_attempt", None)
+            operation["section_id"] = section_id
+            persist()
+            return section_id
+        return self.append_blocks(page_id, [heading_block(2, WORKFLOW_HISTORY_SECTION_TITLE, toggleable=True)])[0]
+
+    def update_block(self, block_id, block):
+        kind = block["type"]
+        return self.request("PATCH", f"blocks/{block_id}", {kind: block[kind]})
+
+    def sync_workflow_history_entry(self, page_id, entry_line, waiting_line, operation, persist):
+        """Append this run's history line and update/append the trailing waiting line without deleting prior rows."""
+        if operation.get("entry_written") and operation.get("waiting_text") == waiting_line:
+            return
+        section_id = self.ensure_workflow_history_section(page_id, operation=operation, persist=persist)
+        entry_block = paragraph_block(entry_line, color="default", parse_md=False)
+        waiting_block = paragraph_block(waiting_line, color="gray", parse_md=False) if waiting_line else None
+
+        # Step 1: record this run's completed stage row once (never overwrite or delete prior completed rows).
+        if not operation.get("entry_written"):
+            entry_attempt = operation.get("entry_attempt")
+            prev_attempts = 0
+            if isinstance(entry_attempt, dict) and entry_attempt.get("mode") == "append":
+                _ensure_reconcile_due(entry_attempt, "流程历史行写入")
+                existing = list(self.children(section_id))
+                baseline = set(entry_attempt.get("baseline_ids") or ())
+                new_blocks = [block for block in existing if block["id"] not in baseline]
+                expected_count = 2 if entry_attempt.get("with_waiting") else 1
+                if not new_blocks:
+                    prev_attempts = _advance_empty_reconcile(entry_attempt, persist, "流程历史行写入")
+                    operation.pop("entry_attempt", None)
+                    persist()
+                elif (len(new_blocks) < expected_count
+                      and same_timeline_block(new_blocks[0], entry_block)):
+                    # Legacy 2-block batch partially visible: wait for remaining block rather than appending a duplicate.
+                    _advance_empty_reconcile(entry_attempt, persist, "流程历史行写入")
+                    raise TimelineWriteUncertain("流程历史批量写入仅部分可见，请人工核对")
+                elif (len(new_blocks) == expected_count
+                      and same_timeline_block(new_blocks[0], entry_block)
+                      and (expected_count == 1
+                           or (waiting_block is not None and same_timeline_block(new_blocks[1], waiting_block)))):
+                    operation["entry_block_id"] = new_blocks[0]["id"]
+                    operation["entry_written"] = True
+                    if expected_count == 2:
+                        operation["waiting_block_id"] = new_blocks[1]["id"]
+                        operation["waiting_text"] = waiting_line
+                    operation.pop("entry_attempt", None)
+                    persist()
+                else:
+                    raise TimelineWriteUncertain("流程历史存在未确认的新增区块，请人工核对")
+            elif isinstance(entry_attempt, dict) and entry_attempt.get("mode") == "update":
+                target_id = entry_attempt.get("target_block_id")
+                existing = list(self.children(section_id))
+                target = next((block for block in existing if block["id"] == target_id), None)
+                if target is None:
+                    raise TimelineWriteUncertain("流程历史待更新区块不存在，请人工核对")
+                if not same_timeline_block(target, entry_block):
+                    self.update_block(target_id, entry_block)
+                operation["entry_block_id"] = target_id
+                operation["entry_written"] = True
+                operation.pop("entry_attempt", None)
+                persist()
+            else:
+                existing = list(self.children(section_id))
+
+            if not operation.get("entry_written"):
+                if existing and self.is_workflow_waiting_block(existing[-1]):
+                    target_id = existing[-1]["id"]
+                    operation["entry_attempt"] = {"mode": "update", "target_block_id": target_id}
+                    persist()
+                    try:
+                        self.update_block(target_id, entry_block)
+                    except NotionRequestRejected:
+                        operation.pop("entry_attempt", None)
+                        persist()
+                        raise
+                    operation["entry_block_id"] = target_id
+                    operation["entry_written"] = True
+                    operation.pop("entry_attempt", None)
+                    persist()
+                else:
+                    # Append only the single stage entry here; Step 2 appends the waiting line separately
+                    # so a lost response can never leave a 2-block batch partially visible.
+                    operation["entry_attempt"] = {
+                        "mode": "append",
+                        "baseline_ids": [block["id"] for block in existing],
+                        "write_attempts": prev_attempts + 1,
+                        "reconcile_checks": 0,
+                        "next_check_at": None,
+                    }
+                    persist()
+                    try:
+                        created = self.append_blocks(section_id, [entry_block])
+                    except NotionRequestRejected:
+                        operation.pop("entry_attempt", None)
+                        persist()
+                        raise
+                    operation["entry_block_id"] = created[0]
+                    operation["entry_written"] = True
+                    operation.pop("entry_attempt", None)
+                    persist()
+
+        # Step 2: ensure the single trailing waiting line matches waiting_line.
+        # Never reuse or overwrite this run's entry_block_id even if a stale read-back still shows old text.
+        if waiting_block is None or operation.get("waiting_text") == waiting_line:
+            return
+        entry_block_id = operation.get("entry_block_id")
+        waiting_attempt = operation.get("waiting_attempt")
+        prev_waiting_attempts = 0
+        if isinstance(waiting_attempt, dict) and waiting_attempt.get("mode") == "append":
+            _ensure_reconcile_due(waiting_attempt, "流程历史等待节点写入")
+            existing = list(self.children(section_id))
+            baseline = set(waiting_attempt.get("baseline_ids") or ())
+            if entry_block_id:
+                baseline.add(entry_block_id)
+            new_blocks = [block for block in existing if block["id"] not in baseline]
+            if not new_blocks:
+                prev_waiting_attempts = _advance_empty_reconcile(waiting_attempt, persist, "流程历史等待节点写入")
+                operation.pop("waiting_attempt", None)
+                persist()
+            elif len(new_blocks) == 1 and same_timeline_block(new_blocks[0], waiting_block):
+                operation["waiting_block_id"] = new_blocks[0]["id"]
+                operation["waiting_text"] = waiting_line
+                operation.pop("waiting_attempt", None)
+                persist()
+                return
+            else:
+                raise TimelineWriteUncertain("流程历史等待节点写入结果未确认，请人工核对")
+        else:
+            existing = list(self.children(section_id))
+
+        waiting_target = None
+        known_waiting_id = operation.get("waiting_block_id")
+        if known_waiting_id and known_waiting_id != entry_block_id:
+            waiting_target = next((block for block in existing if block["id"] == known_waiting_id), None)
+        if (waiting_target is None and existing
+                and existing[-1]["id"] != entry_block_id
+                and self.is_workflow_waiting_block(existing[-1])):
+            waiting_target = existing[-1]
+        if waiting_target is not None:
+            if not same_timeline_block(waiting_target, waiting_block):
+                self.update_block(waiting_target["id"], waiting_block)
+            operation["waiting_block_id"] = waiting_target["id"]
+            operation["waiting_text"] = waiting_line
+            persist()
+            return
+
+        baseline_ids = [block["id"] for block in existing]
+        if entry_block_id and entry_block_id not in baseline_ids:
+            baseline_ids.append(entry_block_id)
+        operation["waiting_attempt"] = {
+            "mode": "append",
+            "baseline_ids": baseline_ids,
+            "write_attempts": prev_waiting_attempts + 1,
+            "reconcile_checks": 0,
+            "next_check_at": None,
+        }
+        persist()
+        try:
+            created = self.append_blocks(section_id, [waiting_block])
+        except NotionRequestRejected:
+            operation.pop("waiting_attempt", None)
+            persist()
+            raise
+        operation["waiting_block_id"] = created[0]
+        operation["waiting_text"] = waiting_line
+        operation.pop("waiting_attempt", None)
+        persist()
+
     def ensure_timeline_section(self, page_id, *, operation=None, persist=None):
         section_state = None
         if operation is not None and persist is not None:
@@ -901,7 +1134,7 @@ class Notion:
         operation["written"] = True
         persist()
 
-    def update(self, page_id, *, status=None, run_id=None, summary=None):
+    def update(self, page_id, *, status=None, run_id=None, summary=None, flow_stage=None):
         props = {}
         if status is not None:
             props["状态"] = {"status": {"name": status}}
@@ -909,6 +1142,10 @@ class Notion:
             props["最近运行 ID"] = {"rich_text": rich(run_id)}
         if summary is not None:
             props["运行摘要"] = {"rich_text": rich(summary[:1800])}
+        if flow_stage is not None and getattr(self, "flow_stage_enabled", False):
+            props[FLOW_STAGE_PROPERTY] = {"rich_text": rich(flow_stage[:1800])}
+        if not props:
+            return {}
         return self.request("PATCH", "pages/" + page_id, {"properties": props})
 
     def result_chunk(self, page_id, marker, content):

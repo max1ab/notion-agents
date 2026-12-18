@@ -41,8 +41,8 @@ class Context:
     def wait(self, summary, **state):
         return dict(action="wait", summary=summary, state=state)
 
-    def block(self, summary):
-        return dict(action="block", summary=summary, state={})
+    def block(self, summary, **state):
+        return dict(action="block", summary=summary, state=state)
 
 
 def _decide(data):

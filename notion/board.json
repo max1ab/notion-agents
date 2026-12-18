@@ -53,6 +53,9 @@
       },
       "运行摘要": {
         "type": "rich_text"
+      },
+      "流程阶段": {
+        "type": "rich_text"
       }
     }
   },

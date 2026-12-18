@@ -16,6 +16,7 @@ from pathlib import Path
 from . import agy, harness_runtime as harness, workspace
 from .config import AGENT_NAMES, load
 from .delivery import Delivery
+from .harness_display import claim_flow_stage, stopped_flow_stage, sync_run_workflow_history
 from .errors import (
     can_safely_auto_retry,
     classify_run_failure,
@@ -1301,8 +1302,10 @@ class Worker:
         (run_dir / "snapshot.json").write_text(json.dumps(run, ensure_ascii=False, indent=2))
         # Ambiguous claim response leaves a durable claimed record; recovery will reconcile, not launch.
         try:
+            stage = claim_flow_stage(run)
             self.notion.update(page["id"], status="执行中", run_id=run_id,
-                               summary=format_claim_summary(run))
+                               summary=format_claim_summary(run),
+                               **({"flow_stage": stage} if stage is not None else {}))
         except NotionError:
             # For an automatic claim, a matching remote receipt proves the write landed.
             if not automatic or value(self.notion.page(page["id"]), "最近运行 ID") != run_id:
@@ -2125,7 +2128,10 @@ class Worker:
                     current = self.notion.page(page["id"])
                     if (value(current, "最近运行 ID") == source["id"] and value(current, "状态") == "执行中"
                             and not current.get("archived") and not current.get("in_trash")):
-                        self.notion.update(page["id"], status="需处理", summary="流程暂停：" + action["stopped"][:150])
+                        sync_run_workflow_history(self.notion, self.store, source)
+                        stage = stopped_flow_stage(source)
+                        self.notion.update(page["id"], status="需处理", summary="流程暂停：" + action["stopped"][:150],
+                                           **({"flow_stage": stage} if stage is not None else {}))
                     return False
                 notice = "stop-" + kind
                 if not source.get("comment_operations", {}).get(notice, {}).get("comment_id"):

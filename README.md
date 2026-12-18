@@ -192,7 +192,7 @@ The default `single` workflow enables handoffs on open cards without a fixed tur
 
 ### Project workflows (experimental)
 
-Select `Harness` on the Notion project. Leave it blank for `single`, choose [review](notion_agent/harnesses/review.py) for agy development and Codex review, or [scaffold](notion_agent/harnesses/scaffold.py) for a human checkpoint before implementation. A trusted project file at `.notion-agent/harness.py` overrides these choices. Select `关闭` to disable both workflows and automatic handoffs. Review the script before running `python3 -m notion_agent trust-harness /path/to/project` on the worker. [Event API and examples (Chinese)](examples/harness/README.md).
+Select `Harness` on the Notion project. Leave it blank for `single`, choose [review](notion_agent/harnesses/review.py) for agy development and Codex review, or [scaffold](notion_agent/harnesses/scaffold.py) for a human checkpoint before implementation. A trusted project file at `.notion-agent/harness.py` overrides these choices. Select `关闭` to disable both workflows and automatic handoffs. Review the script before running `python3 -m notion_agent trust-harness /path/to/project` on the worker. Optionally add the rich-text column `流程阶段` to the task board to display the current workflow stage without overwriting progress summaries or assignee, while the issue body maintains an independent `流程历史` toggle section (boards without `流程阶段` and `single`/`关闭` remain compatible). [Event API and examples (Chinese)](examples/harness/README.md).
 
 ## Agent settings
 

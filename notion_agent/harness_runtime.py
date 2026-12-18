@@ -6,6 +6,19 @@ import sys
 from pathlib import Path
 
 from .config import AGENT_NAMES
+from .harness_display import (
+    DEFAULT_BLOCK_NODE,
+    DEFAULT_WAIT_NODE,
+    is_active_harness,
+    make_stage,
+    resolve_block_stage,
+    resolve_manual_stage,
+    resolve_next_run_stage,
+    resolve_run_stage,
+    resolve_stage_outcome,
+    resolve_wait_stage,
+    resume_wait_stage,
+)
 from .harnesses.single import delegation_request
 from .notion import text_of
 
@@ -85,7 +98,8 @@ def prepare(config, root, agent, previous, *, automatic, issue, trigger, notion)
         if not same_policy(spec, prior):
             raise ValueError("Harness 已变更，请人工重新派单")
         return {**spec, "state": prior["next"], "prompt": automatic["task"],
-                "step": prior["step"] + 1, "counts": prior["counts"]}
+                "step": prior["step"] + 1, "counts": prior["counts"],
+                "current_stage": resolve_next_run_stage(prior, agent=agent)}
     if not spec:
         return None
     if not code:
@@ -103,8 +117,14 @@ def prepare(config, root, agent, previous, *, automatic, issue, trigger, notion)
         raise ValueError("Harness 接单需要返回 ctx.run 或 ctx.manual")
     if result.get("agent") != agent:
         raise ValueError(f"Harness 本轮需要由 {result.get('agent')} 接单，请核对执行人或点名")
-    return {**spec, "state": result["state"], "prompt": result["prompt"], "step": 0,
-            "counts": {}, "manual": result["action"] == "manual"}
+    manual = result["action"] == "manual"
+    current_stage = resolve_manual_stage(result, agent=agent) if manual else resolve_run_stage(result, agent=agent)
+    flow = {**spec, "state": result["state"], "prompt": result["prompt"], "step": 0,
+            "counts": {}, "manual": manual, "current_stage": current_stage}
+    if manual and same_policy(spec, prior):
+        if preserved_wait := resume_wait_stage(prior):
+            flow["resume_wait_stage"] = preserved_wait
+    return flow
 
 
 def complete(config, run, reply, *, succeeded):
@@ -114,10 +134,19 @@ def complete(config, run, reply, *, succeeded):
             run["actions"] = delegation_request(run, reply) if succeeded else []
         return
     run["actions"] = []
+    active = is_active_harness(flow)
     if run["target_status"] != "待我验收":
+        if active:
+            flow["stage_outcome"] = resolve_stage_outcome(run, succeeded=succeeded)
+            flow["next_action"] = "failed" if not succeeded else "needs_attention"
+            flow["next_stage"] = make_stage(DEFAULT_BLOCK_NODE)
         return
     if flow.get("manual"):
         flow["next"] = flow["state"]
+        if active:
+            flow["stage_outcome"] = resolve_stage_outcome(run, succeeded=succeeded, action="manual")
+            flow["next_action"] = "wait"
+            flow["next_stage"] = flow.get("resume_wait_stage") or make_stage(DEFAULT_WAIT_NODE)
         return
     try:
         spec, code = policy(config, run["project_root"], run["project_settings"].get("harness"))
@@ -135,19 +164,29 @@ def complete(config, run, reply, *, succeeded):
         if not isinstance(state, dict) or not isinstance(summary, str) or not summary.strip():
             raise ValueError("Harness 缺少有效的 state 或 summary")
         if action == "run":
-            agent, prompt = result.get("agent"), result.get("prompt")
-            if agent not in AGENT_NAMES or not isinstance(prompt, str) or not prompt.strip():
+            next_agent, prompt = result.get("agent"), result.get("prompt")
+            if next_agent not in AGENT_NAMES or not isinstance(prompt, str) or not prompt.strip():
                 raise ValueError("Harness 派单需要有效的 agent 和 prompt")
             if flow["step"] >= 20:
                 raise ValueError("Harness 已达连续派单上限")
-            run["actions"] = [{"kind": "派单", "agent": agent, "task": prompt}]
+            run["actions"] = [{"kind": "派单", "agent": next_agent, "task": prompt}]
             run["target_status"] = "执行中"
+            next_stage = resolve_run_stage(result, agent=next_agent)
         elif action == "block":
             run["target_status"] = "需处理"
-        elif action != "wait":
+            next_stage = resolve_block_stage(result)
+        elif action == "wait":
+            next_stage = resolve_wait_stage(result)
+        else:
             raise ValueError("Harness 未返回 run、wait 或 block")
         flow["next"] = state
+        flow["next_action"] = action
+        flow["next_stage"] = next_stage
+        flow["stage_outcome"] = resolve_stage_outcome(run, succeeded=succeeded, action=action)
         run["harness_summary"] = summary[:200]
     except ValueError as exc:
         run["target_status"] = "需处理"
         run["harness_summary"] = str(exc)
+        flow["next_action"] = "error"
+        flow["next_stage"] = make_stage(DEFAULT_BLOCK_NODE)
+        flow["stage_outcome"] = resolve_stage_outcome(run, succeeded=succeeded, action="error")

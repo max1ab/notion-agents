@@ -20,19 +20,19 @@ from notion_agent.harness import on
 
 @on("issue.created")
 def develop(ctx):
-    return ctx.run("agy", "完成开发和测试，保留修改供审查。")
+    return ctx.run("agy", "完成开发和测试，保留修改供审查。", node="开发")
 
 @on("agy.completed")
 def review(ctx):
-    return ctx.run("Codex", "审查本次修改，报告阻塞问题，不修改文件。")
+    return ctx.run("Codex", "审查本次修改，报告阻塞问题，不修改文件。", node="审查", round=ctx.round)
 
 @on("Codex.completed")
 def check(ctx):
     if ctx.result.approved:
-        return ctx.wait("审查通过，等待人工验收")
+        return ctx.wait("审查通过，等待人工验收", node="等待人工验收")
     if ctx.result.approved is None or ctx.round >= 3:
-        return ctx.block("请人工核对审查结论")
-    return ctx.run("agy", "根据本轮审查反馈修复并验证。")
+        return ctx.block("请人工核对审查结论", node="等待人工处理")
+    return ctx.run("agy", "根据本轮审查反馈修复并验证。", node="修复", round=ctx.round)
 ```
 
 **自定义脚本拥有服务账号的权限。** 在执行机上读过脚本并确认可信后，从服务目录使用与服务相同的配置执行一次：
@@ -48,6 +48,12 @@ python3 -m notion_agent trust-harness /absolute/path/to/project
 - `issue.created` 在「待办」接单时触发，包括重新设置待办。未定义时由当前执行人按任务正文执行。
 - `comment.received` 处理新接单的点名评论，提供 `ctx.comment` 和 `ctx.human`（按评论作者类型判断）。默认 `ctx.manual()` 只回复本轮，不启动自动流程。直接进入活跃会话的 steer 不产生新事件。
 - `agy.completed`、`Codex.completed`、`Claude Code.completed` 按实际执行人触发。未定义时默认等待验收。`ctx.round` 是本次流程中该 Agent 的完成次数。`ctx.result` 提供回复末尾 48000 字符 `reply` 和验收 JSON `verdict`。`review` 为 approved 或 rejected 时，`approved` 对应 True 或 False，缺失或无效时为 None。
-- `ctx.run(agent, prompt, stage="...")` 在接单时设置本轮要求，在完成时派发下一轮。`ctx.wait(summary, stage="...")` 等待人工验收，`ctx.block(summary)` 暂停流程。可用额外关键字传递 JSON 状态，在下一事件通过 `ctx.state` 读取。任务快照在 `ctx.issue`。
+- `ctx.run(agent, prompt, *, summary=None, **state)` 在接单时设置本轮要求，在完成时派发下一轮。`ctx.wait(summary, **state)` 等待人工验收，`ctx.block(summary, **state)` 暂停流程。所有额外关键字（包括 `node`、`round`、`stage`）均原样保存在 `ctx.state`，兼容已有插件状态；展示层按 `node`（缺省回退 `stage`）和正整数 `round` 渲染当前阶段，非字符串 `node` 或非正整数 `round` 会静默忽略而不影响流程执行。任务快照在 `ctx.issue`。
+
+## 看板阶段与流程历史
+
+- **任务表可选文本字段「流程阶段」**（见 [board.json](../../notion/board.json)）：启用非 `single`/非「关闭」流程时展示插件定义的当前节点、适用时的轮次和实际执行 Agent（如 `审查 #2 · Codex`、`修复 #1 · agy`、`等待人工验收`）。执行中进度刷新只更新「运行摘要」，不覆盖「流程阶段」，也不改「执行人」。旧看板缺少该列时自动跳过写入。
+- **Issue 正文「流程历史」折叠区**：与「对话记录」独立维护，按时间顺序每阶段一行，展示开始时间、结果、节点、Agent 与实际耗时，并在末尾标明当前等待节点（例如 `14:18  退回  审查 #1 · Codex · 4m`、`当前等待  等待人工验收`）。结果区分审查 `通过`/`退回`、普通阶段 `完成`、执行 `失败`、`需处理` 与 `暂停`。读取任务正文时会自动跳过「流程历史」，不回传给 Agent。
+- `single` 和「关闭」流程不写「流程阶段」也不创建「流程历史」。
 
 自动步骤之间卡片保持「执行中」，下一轮扫描接续，最多连续派单 20 次。新接单的点名评论会取代尚未启动的自动步骤。失败或需要人工判断时进入「需处理」。两个示例均保留人工提交合并步骤，可在验收后明确评论 `@codex 提交并合并到 main`。移动到「完成」或「放弃」不会触发合并。

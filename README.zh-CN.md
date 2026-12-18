@@ -240,7 +240,7 @@ Claude 的审查意见会回到同一讨论。如果需要 Codex 继续，Claude
 
 ## 项目流程插件（实验）
 
-在 Notion 项目表的 `Harness` 单选列选择 `review`（agy 开发、Codex 审查）或 `scaffold`（先确认框架再实现）。留空默认 `single`。受信任的项目脚本 `.notion-agent/harness.py` 优先于内置流程。选择「关闭」停用脚本和自动转派。[配置与示例](examples/harness/README.md)
+在 Notion 项目表的 `Harness` 单选列选择 `review`（agy 开发、Codex 审查）或 `scaffold`（先确认框架再实现）。留空默认 `single`。受信任的项目脚本 `.notion-agent/harness.py` 优先于内置流程。选择「关闭」停用脚本和自动转派。任务表可选添加文本字段「流程阶段」展示当前节点与实际 Agent，Issue 正文独立维护「流程历史」记录各阶段耗时与结果（缺列或 `single`/「关闭」保持兼容）。[配置与示例](examples/harness/README.md)
 
 ## 执行进度
 

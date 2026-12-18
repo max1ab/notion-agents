@@ -41,6 +41,8 @@ class RemoteTimelineNotion(FakeNotion):
         self.patch_calls = []
         self.fail_next_append_before_write = False
         self.fail_next_append_after_write = False
+        self.fail_next_block_update_before_write = False
+        self.fail_next_block_update_after_write = False
         if initial_body_blocks:
             self._append_raw(p["id"], initial_body_blocks)
 
@@ -107,6 +109,28 @@ class RemoteTimelineNotion(FakeNotion):
                 self.fail_next_append_after_write = False
                 raise NotionError(f"Notion PATCH {path}: 网络错误或响应不确定")
             return {"results": created}
+        if method == "PATCH" and path.startswith("blocks/") and "/children" not in path:
+            block_id = path.split("/")[1]
+            if block_id not in self.block_index or self.block_index[block_id].get("in_trash"):
+                raise NotionRequestRejected(f"Notion PATCH {path}: HTTP 404")
+            if self.fail_next_block_update_before_write:
+                self.fail_next_block_update_before_write = False
+                raise NotionError(f"Notion PATCH {path}: 网络错误或响应不确定")
+            blk = self.block_index[block_id]
+            kind = blk["type"]
+            blk[kind] = copy.deepcopy(body[kind])
+            blk["last_edited_time"] = self._next_edited_time()
+            self.patch_calls.append((path, copy.deepcopy(body)))
+            if self.fail_next_block_update_after_write:
+                self.fail_next_block_update_after_write = False
+                raise NotionError(f"Notion PATCH {path}: 网络错误或响应不确定")
+            return copy.deepcopy(blk)
+        if method == "DELETE" and path.startswith("blocks/"):
+            block_id = path.split("/")[1]
+            if block_id not in self.block_index or self.block_index[block_id].get("in_trash"):
+                raise NotionRequestRejected(f"Notion DELETE {path}: HTTP 404")
+            self.block_index[block_id]["in_trash"] = True
+            return copy.deepcopy(self.block_index[block_id])
         raise AssertionError(f"Unexpected request: {method} {path}")
 
     children = Notion.children
@@ -114,7 +138,12 @@ class RemoteTimelineNotion(FakeNotion):
     append_blocks = Notion.append_blocks
     timeline_author_id = Notion.timeline_author_id
     is_timeline_section = Notion.is_timeline_section
+    is_workflow_history_section = Notion.is_workflow_history_section
+    is_workflow_waiting_block = Notion.is_workflow_waiting_block
     ensure_timeline_section = Notion.ensure_timeline_section
+    ensure_workflow_history_section = Notion.ensure_workflow_history_section
+    update_block = Notion.update_block
+    sync_workflow_history_entry = Notion.sync_workflow_history_entry
     append_timeline_entry = Notion.append_timeline_entry
 
     def live_children(self, parent_id=None):
