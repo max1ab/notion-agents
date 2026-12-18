@@ -93,6 +93,11 @@ class LifecycleTests(unittest.IsolatedAsyncioTestCase):
 
         def git(root, env, *args, failure):
             if args == ("rev-parse", "--show-toplevel"):
+                resolved = Path(root).resolve()
+                for path in created:
+                    wt = Path(path).resolve()
+                    if resolved == wt or resolved.is_relative_to(wt):
+                        return str(wt) + "\n"
                 return str(self.root.resolve()) + "\n"
             if args == ("rev-parse", "--path-format=absolute", "--git-common-dir"):
                 return str(self.root / ".git") + "\n"
@@ -381,7 +386,7 @@ while True:
 
             # Process has NOT exited yet -> lock MUST stay held; page-2 MUST NOT start yet.
             self.assertIn(run["id"], worker.jobs)
-            self.assertTrue(worker.project_busy(self.notion.card("page-2")))
+            self.assertTrue(await worker.project_busy(self.notion.card("page-2")))
             self.assertEqual(self.store.get(run["id"])["phase"], "running")
             self.assertEqual(value(self.notion.card("page-2"), "状态"), "待办")
 
