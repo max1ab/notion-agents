@@ -99,13 +99,45 @@ def _registered_worktree(root, directory, env):
     return None
 
 
+_UNSET = object()
+
+
+def _git_env(env=None):
+    # Inherited Git variables can redirect even an explicit -C to another repository.
+    source = os.environ if env is None else env
+    return {key: value for key, value in source.items() if not key.startswith("GIT_")}
+
+
+def _safe_resolve(path: Path) -> Path:
+    try:
+        return path.resolve()
+    except (OSError, RuntimeError):
+        return path
+
+
+def execution_directory(target) -> Path:
+    if isinstance(target, (str, os.PathLike)):
+        return Path(target)
+    return Path(target.get("workspace") or target["project_settings"]["path"])
+
+
+def same_directory(first: Path, second: Path) -> bool:
+    first = _safe_resolve(first)
+    second = _safe_resolve(second)
+    if first == second:
+        return True
+    try:
+        return first.samefile(second)
+    except OSError:
+        return False
+
+
 def _worktree_settings(run, env):
     root = recorded_root(run)
     directory = Path(run["workspace"])
     if directory.resolve() != directory:
         raise ValueError("worktree 路径经过符号链接，请核对原目录")
-    # Inherited Git variables can redirect even an explicit -C to another repository.
-    git_env = {key: value for key, value in env.items() if not key.startswith("GIT_")}
+    git_env = _git_env(env)
     failure = "启用 worktree 的项目需要将本机目录配置为 Git 仓库根目录"
     top = _git(root, git_env, "rev-parse", "--show-toplevel", failure=failure)
     if Path(top.removesuffix("\n")).resolve() != root:
@@ -147,7 +179,46 @@ def prepare(run, env):
     return {"workspace_base": base, "workspace_ready": True}
 
 
+def git_toplevel(directory: Path, env=None) -> Path | None:
+    try:
+        if not directory.is_dir():
+            return None
+        top = _git(directory, _git_env(env), "rev-parse", "--show-toplevel", failure="无法确定 Git 工作区")
+    except (OSError, ValueError):
+        return None
+    raw = top.removesuffix("\n")
+    return _safe_resolve(Path(raw)) if raw else None
+
+
+def worktree_root(target, env=None) -> Path | None:
+    directory = execution_directory(target)
+    # Preparation can briefly create an empty directory before Git installs its
+    # metadata. No agent runs there until prepare() validates and succeeds.
+    if (isinstance(target, dict) and target.get("workspace_branch")
+            and target.get("workspace_preparing") and not target.get("workspace_ready")):
+        project_root = recorded_root(target)
+        project_top = git_toplevel(project_root, env)
+        if project_top is not None and same_directory(project_top, project_root):
+            return _safe_resolve(directory)
+    try:
+        exists = directory.exists() or directory.is_symlink()
+    except OSError:
+        exists = False
+    if exists:
+        return git_toplevel(directory, env)
+    # A newly planned built-in worktree does not exist yet before claim/prepare; once created,
+    # its Git worktree root will be the worktree directory itself.
+    if isinstance(target, dict) and target.get("workspace_branch") and not target.get("workspace_ready"):
+        project_root = recorded_root(target)
+        project_top = git_toplevel(project_root, env)
+        if project_top is not None and same_directory(project_top, project_root):
+            return _safe_resolve(directory)
+    return None
+
+
 def overlaps(first: Path, second: Path):
+    first = _safe_resolve(first)
+    second = _safe_resolve(second)
     if first.is_relative_to(second) or second.is_relative_to(first):
         return True
     # Different spellings can refer to the same directory on case-insensitive volumes.
@@ -159,3 +230,16 @@ def overlaps(first: Path, second: Path):
             except OSError:
                 continue
     return False
+
+
+def conflicts(first, second, *, env=None, first_root=_UNSET, second_root=_UNSET) -> bool:
+    first_dir = execution_directory(first)
+    second_dir = execution_directory(second)
+    if first_root is _UNSET:
+        first_root = worktree_root(first, env)
+    if first_root is not None:
+        if second_root is _UNSET:
+            second_root = worktree_root(second, env)
+        if second_root is not None:
+            return same_directory(first_root, second_root)
+    return overlaps(first_dir, second_dir)

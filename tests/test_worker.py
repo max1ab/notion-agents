@@ -299,12 +299,17 @@ class WorkerTests(unittest.IsolatedAsyncioTestCase):
 
         def git(root, env, *args, failure):
             if args == ("rev-parse", "--show-toplevel"):
+                resolved = Path(root).resolve()
+                for path in tuple(created):
+                    wt = Path(path).resolve()
+                    if resolved == wt or resolved.is_relative_to(wt):
+                        return str(wt) + "\n"
                 return str(self.root.resolve()) + "\n"
             if args == ("rev-parse", "--path-format=absolute", "--git-common-dir"):
                 return str(self.root / ".git") + "\n"
             if args == ("worktree", "list", "--porcelain", "-z"):
                 return "".join(f"worktree {path}\0HEAD {base}\0branch refs/heads/{branch}\0\0"
-                               for path, branch in created.items())
+                               for path, branch in tuple(created.items()))
             if args == ("rev-parse", "--verify", "HEAD^{commit}"):
                 return base + "\n"
             operation, add, flag, branch, separator, path, commit = args
@@ -328,17 +333,25 @@ class WorkerTests(unittest.IsolatedAsyncioTestCase):
         self.notion.extra_pages[other["id"]] = other
         child = self.root / "direct-child"
         child.mkdir()
-        projects["project-direct"] = {**projects["project-1"], "path": str(child)}
+        sibling = self.root / "direct-sibling"
+        sibling.mkdir()
+        projects["project-direct"] = {**projects["project-1"], "path": str(child), "notion_page_id": "project-direct"}
+        projects["project-sibling"] = {**projects["project-1"], "path": str(sibling), "notion_page_id": "project-sibling"}
         direct = copy.deepcopy(other)
         direct["id"] = "page-direct"
         direct["properties"]["项目"]["relation"] = [{"id": "project-direct"}]
         self.notion.extra_pages[direct["id"]] = direct
+        direct_sibling = copy.deepcopy(other)
+        direct_sibling["id"] = "page-direct-sibling"
+        direct_sibling["properties"]["项目"]["relation"] = [{"id": "project-sibling"}]
+        self.notion.extra_pages[direct_sibling["id"]] = direct_sibling
         main_file = self.root / "user-edits.txt"
         main_file.write_text("未提交的用户改动")
         started, release = asyncio.Queue(), asyncio.Event()
 
         async def runner(config, run, store):
-            (Path(run["workspace"]) / "agent.txt").write_text(run["page_id"])
+            if run.get("workspace_branch"):
+                (Path(run["workspace"]) / "agent.txt").write_text(run["page_id"])
             started.put_nowait(run)
             await release.wait()
             await self.fake_runner(config, run, store)
@@ -347,11 +360,16 @@ class WorkerTests(unittest.IsolatedAsyncioTestCase):
         await worker.scan(background=True)
         jobs = [job for _, job in worker.jobs.values()]
         try:
-            runs = [await asyncio.wait_for(started.get(), 5) for _ in range(2)]
-            self.assertEqual({r["page_id"] for r in runs}, {"page-1", "page-2"})
+            runs = [await asyncio.wait_for(started.get(), 5) for _ in range(3)]
+            running = {r["page_id"] for r in runs}
+            self.assertIn(running, ({"page-1", "page-2", "page-direct"},
+                                    {"page-1", "page-2", "page-direct-sibling"}))
             self.assertEqual(len(created), 2)
-            self.assertEqual(value(direct, "状态"), "待办")
-            for run in runs:
+            # Another direct card in a sibling subdirectory of the same Git worktree still serializes.
+            waiting = direct_sibling if "page-direct" in running else direct
+            self.assertEqual(value(waiting, "状态"), "待办")
+            worktree_runs = [r for r in runs if r["page_id"] in {"page-1", "page-2"}]
+            for run in worktree_runs:
                 target = Path(run["workspace"])
                 self.assertEqual(target.parent, self.config.state_dir / "worktrees")
                 self.assertEqual((target / "agent.txt").read_text(), run["page_id"])
@@ -364,7 +382,7 @@ class WorkerTests(unittest.IsolatedAsyncioTestCase):
             await asyncio.gather(*jobs)
             if worker.claim_notice_task:
                 await worker.claim_notice_task
-        for run in runs:
+        for run in worktree_runs:
             card = self.notion.card(run["page_id"])
             self.assertEqual(value(card, "状态"), "待我验收")
             self.assertIn(run["workspace_branch"], value(card, "运行摘要"))
@@ -728,7 +746,19 @@ class WorkerTests(unittest.IsolatedAsyncioTestCase):
         card3["id"] = "page-3"
         self.notion.extra_pages.update({"page-2": card2, "page-3": card3})
 
-        # First: Card 1 (direct-bound) starts via comment -> Card 2 & Card 3 (new worktree) MUST wait!
+        # First: Card 1 (direct-bound on main worktree) and Card 2 & Card 3 (independent worktrees,
+        # not yet created before claim) have distinct Git worktree roots and run concurrently,
+        # while a second direct-bound card on the main worktree (Card 1b) MUST serialize with Card 1.
+        card1b = copy.deepcopy(card2)
+        card1b["id"] = "page-1b"
+        sub_dir = self.root / "pkg-direct"
+        sub_dir.mkdir()
+        projects["project-direct-sub"] = {
+            **projects["project-1"], "path": str(sub_dir), "worktree": False, "notion_page_id": "project-direct-sub",
+        }
+        card1b["properties"]["项目"]["relation"] = [{"id": "project-direct-sub"}]
+        self.notion.extra_pages["page-1b"] = card1b
+
         started, release = asyncio.Queue(), asyncio.Event()
 
         async def blocking_runner(config, run, store):
@@ -739,47 +769,32 @@ class WorkerTests(unittest.IsolatedAsyncioTestCase):
         self.incoming("@codex 占用直接目录", "direct-busy")
         bg_worker = Worker(self.config, self.notion, self.store, blocking_runner)
         await bg_worker.scan(background=True)
-        running_direct = await asyncio.wait_for(started.get(), 5)
-        self.assertEqual(running_direct["page_id"], "page-1")
-        self.assertEqual(len(bg_worker.jobs), 1)
-        self.assertEqual(value(card2, "状态"), "待办")
-        self.assertEqual(value(card3, "状态"), "待办")
+        runs = [await asyncio.wait_for(started.get(), 5) for _ in range(3)]
+        self.assertEqual({r["page_id"] for r in runs}, {"page-1", "page-2", "page-3"})
+        self.assertEqual(len(bg_worker.jobs), 3)
+        # Card 1b targets a subdirectory of the same main Git worktree as Card 1 -> MUST wait.
+        self.assertEqual(value(card1b, "状态"), "待办")
+        self.assertTrue(await bg_worker.project_busy(card1b))
+        # Same card is always busy even for a worktree card.
+        self.assertTrue(await bg_worker.project_busy(card2))
         jobs = [job for _, job in bg_worker.jobs.values()]
         release.set()
         await asyncio.gather(*jobs)
         if bg_worker.claim_notice_task:
             await bg_worker.claim_notice_task
+        del self.notion.extra_pages["page-1b"]
 
-        # Second: Card 2 & Card 3 (worktree) start concurrently, while Card 1 (direct-bound) MUST wait!
-        started2, release2 = asyncio.Queue(), asyncio.Event()
-
-        async def blocking_runner2(config, run, store):
-            started2.put_nowait(run)
-            await release2.wait()
-            await self.fake_runner(config, run, store)
-
-        bg_worker.runner = blocking_runner2
-        await bg_worker.scan(background=True)
-        runs = [await asyncio.wait_for(started2.get(), 5) for _ in range(2)]
-        self.assertEqual({r["page_id"] for r in runs}, {"page-2", "page-3"})
-        # While Card 2 & Card 3 are running in worktrees, Card 1 (direct-bound) must be considered busy.
-        self.assertTrue(bg_worker.project_busy(self.notion.p))
-        # Same card is always busy even for a worktree card.
-        self.assertTrue(bg_worker.project_busy(card2))
-        jobs = [job for _, job in bg_worker.jobs.values()]
-        release2.set()
-        await asyncio.gather(*jobs)
-        if bg_worker.claim_notice_task:
-            await bg_worker.claim_notice_task
-
-        # Third: Toggle Worktree=False. Card 2 & Card 3 (both worktree-bound) can still run concurrently,
-        # while a new direct Card 4 MUST wait!
+        # Second: Toggle Worktree=False. Card 2 & Card 3 (bound to independent worktrees) and
+        # new direct Card 4 (main worktree) can all run concurrently, while another new direct Card 5
+        # on the same main worktree MUST wait!
         projects["project-1"]["worktree"] = False
         card4 = copy.deepcopy(card2)
         card4["id"] = "page-4"
         card4["properties"]["状态"]["status"]["name"] = "待办"
         card4["properties"]["最近运行 ID"]["rich_text"] = []
-        self.notion.extra_pages["page-4"] = card4
+        card5 = copy.deepcopy(card4)
+        card5["id"] = "page-5"
+        self.notion.extra_pages.update({"page-4": card4, "page-5": card5})
         card_comments = {
             "page-2": [{"id": "c-p2", "created_time": "2099-01-01T08:10:00Z", "discussion_id": "d-p2",
                         "created_by": {"id": "u1", "type": "person"}, "rich_text": rich("@codex 并行续聊2")}],
@@ -796,14 +811,17 @@ class WorkerTests(unittest.IsolatedAsyncioTestCase):
 
         bg_worker.runner = blocking_runner3
         await bg_worker.scan(background=True)
-        wt_runs = [await asyncio.wait_for(started3.get(), 5) for _ in range(2)]
-        self.assertEqual({r["page_id"] for r in wt_runs}, {"page-2", "page-3"})
-        self.assertEqual(value(card4, "状态"), "待办")
+        wt_runs = [await asyncio.wait_for(started3.get(), 5) for _ in range(3)]
+        self.assertEqual({r["page_id"] for r in wt_runs}, {"page-2", "page-3", "page-4"})
+        # Card 5 shares the main worktree with Card 4 -> MUST wait; Card 1 (direct) is also busy.
+        self.assertEqual(value(card5, "状态"), "待办")
+        self.assertTrue(await bg_worker.project_busy(self.notion.p))
         jobs = [job for _, job in bg_worker.jobs.values()]
         release3.set()
         await asyncio.gather(*jobs)
         if bg_worker.claim_notice_task:
             await bg_worker.claim_notice_task
+        del self.notion.extra_pages["page-5"]
 
         # Fourth: Safety checks remain enforced after toggling Worktree=False.
         # Moving Card 2's worktree directory fails cleanly without recreating it.
@@ -3320,11 +3338,11 @@ sys.exit(1)
         original_page = self.notion.page
         original_body = self.notion.body
         def project_page(id):
-            if id != "project-1":
+            if id not in remote:
                 return original_page(id)
             return {"last_edited_time": remote[id]["notion_last_edited_time"], "properties": project_properties(remote[id])}
         self.notion.page = project_page
-        self.notion.body = lambda id: "项目指令" if id == "project-1" else original_body(id)
+        self.notion.body = lambda id: "项目指令" if id in remote else original_body(id)
         return remote
 
     def subitem_tree(self):

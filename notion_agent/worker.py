@@ -557,27 +557,36 @@ class Worker:
             raise ValueError("本卡已绑定直接目录，项目或工作区目录已变化；请恢复原配置或另建任务卡")
         return planned
 
-    def project_busy(self, page, planned=None):
+    async def project_busy(self, page, planned=None):
         if not self.jobs:
             return False
+        for run, _ in self.jobs.values():
+            if run["page_id"] == page["id"]:
+                return True
         key = project_key(page)
         if planned is None and (project := self.config.projects.get(key)):
             try:
                 planned = self.plan_workspace(page, project)
             except ValueError:
                 pass  # Normal validation handles an unusable project path.
-        for run, _ in self.jobs.values():
-            if run["page_id"] == page["id"]:
+        if planned is None:
+            return False
+        env = child_environment(self.config)
+        while True:
+            # Git and filesystem operations may block. Keep them off the event loop,
+            # and recheck if a job started, finished, or changed workspace meanwhile.
+            runs = {key: dict(run) for key, (run, _) in self.jobs.items()}
+            if any(run["page_id"] == page["id"] for run in runs.values()):
                 return True
-            if planned is None:
-                continue
-            if workspace.overlaps(Path(planned["workspace"]), Path(run["workspace"])):
-                return True
-            if not (planned.get("workspace_branch") and run.get("workspace_branch")) and (
-                    run["snapshot"]["project"] == key
-                    or workspace.overlaps(Path(planned["project_root"]), workspace.recorded_root(run))):
-                return True
-        return False
+
+            def check():
+                root = workspace.worktree_root(planned, env=env)
+                return any(workspace.conflicts(planned, run, env=env, first_root=root)
+                           for run in runs.values())
+
+            busy = await asyncio.to_thread(check)
+            if runs == {key: dict(run) for key, (run, _) in self.jobs.items()}:
+                return busy
 
     def finish_job(self, run_id, task):
         self.jobs.pop(run_id)
@@ -1062,7 +1071,7 @@ class Worker:
         page = self.effective_page(raw_page)
         if self.foreign_child_project(page):
             return
-        if background and self.project_busy(page):
+        if background and await self.project_busy(page):
             return
         def decline(reason):
             if automatic:
@@ -1165,7 +1174,7 @@ class Worker:
             snapshot["parent"] = {**snapshot["parent"], "body": parent_body}
         run_id = str(uuid.uuid4())
         run_dir = self.config.state_dir / "runs" / run_id
-        if background and self.project_busy(page, planned):
+        if background and await self.project_busy(page, planned):
             return None
         resolved_images = []
         in_flight_hashes = []
@@ -1655,7 +1664,7 @@ class Worker:
             eligible_before_body = False
             try:
                 page = self.effective_page(page, page_cache=page_cache)
-                if self.foreign_child_project(page) or (background and self.project_busy(page)):
+                if self.foreign_child_project(page) or (background and await self.project_busy(page)):
                     continue
                 reason = self.candidate(page)
                 if not reason:
@@ -1862,7 +1871,7 @@ class Worker:
 
         async def read_comments(page):
             page = await asyncio.to_thread(self.effective_page, page, page_cache=page_cache)
-            if self.foreign_child_project(page) or (background and self.project_busy(page)):
+            if self.foreign_child_project(page) or (background and await self.project_busy(page)):
                 return None
             comments = await asyncio.to_thread(self.notion.list_comments, page["id"])
             return page, comments
@@ -1897,7 +1906,7 @@ class Worker:
                     page, comments = result
                     if comments_by_page is not None:
                         comments_by_page[page["id"]] = comments
-                    if background and self.project_busy(page):
+                    if background and await self.project_busy(page):
                         continue
                     if await self.scan_page_comments(page, comments, since, background):
                         if claimed_pages is not None:
