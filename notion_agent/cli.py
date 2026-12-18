@@ -28,6 +28,8 @@ def parser():
     sub.add_parser("init", help="生成本机配置，不启动服务")
     for name in ("doctor", "register", "dry-run", "once", "run", "status"):
         sub.add_parser(name)
+    trust = sub.add_parser("trust-harness", help="信任指定项目当前版本的 .notion-agent/harness.py")
+    trust.add_argument("project", type=Path)
     machine = sub.add_parser("machine", help="设置机器名，服务需重启")
     machine.add_argument("name")
     project = sub.add_parser("project", help="新增/修改项目，下一轮自动生效")
@@ -113,6 +115,11 @@ def run(args):
             raise SystemExit(code)
         return
     config = load(path)
+    if args.action == "trust-harness":
+        from .harness_runtime import trust
+        trust(config, args.project)
+        print("已信任该项目当前版本的 Harness，修改后需重新确认。")
+        return
     if args.action == "service-files":
         service_files(config, args.output)
         return

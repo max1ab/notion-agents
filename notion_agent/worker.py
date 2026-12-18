@@ -13,7 +13,7 @@ import uuid
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
-from . import agy, workspace
+from . import agy, harness_runtime as harness, workspace
 from .config import AGENT_NAMES, load
 from .delivery import Delivery
 from .errors import (
@@ -22,6 +22,7 @@ from .errors import (
     format_failure_markdown,
     format_failure_reply_notice,
 )
+from .harnesses.single import AGENT_ALIASES, AGENT_ALIAS_PATTERN
 from .images import ImageCache, ImageError, image_capability_error, image_label
 from .lifecycle import (
     CLOSED,
@@ -35,6 +36,7 @@ from .notion import (
     assignee_property,
     value,
     project_key,
+    project_harness,
     project_worktree_provider,
     text_of,
     NotionError,
@@ -87,8 +89,6 @@ def scan_retry_delay(poll_seconds, failures, error):
 # A sealed run waiting for reconciliation blocks only its own issue, silently.
 WAITING = "存在未结束的本地运行，等待对账"
 MANUAL = "未指定自动执行的 Agent"
-AGENT_ALIASES = {"codex": "Codex", "claude": "Claude Code", "claude code": "Claude Code", "agy": "agy"}
-AGENT_ALIAS_PATTERN = r"codex|claude(?:[ \t]+code)?|agy"
 
 
 def now():
@@ -112,6 +112,8 @@ def format_timeline_time(iso_text):
 
 
 def timeline_stage_label(run, *, succeeded):
+    if run.get("harness") and run.get("target_status") == "执行中":
+        return "阶段完成"
     ok = succeeded and (not updates_issue_status(run) or run.get("target_status") == "待我验收")
     if automatic := run.get("automatic"):
         label = "自动" + automatic["kind"]
@@ -277,13 +279,15 @@ Notion issue：https://www.notion.so/{run['page_id'].replace('-', '')}
             caption = f" | 图注: {item['caption']}" if item.get("caption") else ""
             lines.append(f"{item['index']}. [{source}] 块ID: {item['block_id']}{caption}")
         prompt += "\n".join(lines) + "\n"
-    aliases = "@codex、@claude 或 @agy" if agy_enabled else "@codex 或 @claude"
-    prompt += ("\n本卡允许 Agent 转派。如有明确的交办，在可见回复的最后单独写一行 "
-               f"{aliases} 加具体要求，随后照常输出验收 JSON。\n")
+    if not run.get("harness"):
+        aliases = "@codex、@claude 或 @agy" if agy_enabled else "@codex 或 @claude"
+        prompt += ("\n本卡允许 Agent 转派。如有明确的交办，在可见回复的最后单独写一行 "
+                   f"{aliases} 加具体要求，随后照常输出验收 JSON。\n")
     if run.get("automatic"):
         action = run["automatic"]
         prompt += ("\n--- 本轮自动" + action["kind"] + " ---\n"
-                   + action["sender"] + " 的交办或回传如下。以本轮要求为准。\n"
+                   + ("上一轮回复仅供参考，以项目流程的本次交办为准，不要自行转派。\n" if run.get("harness")
+                      else action["sender"] + " 的交办或回传如下。以本轮要求为准。\n")
                    + text_of(run["trigger"]["rich_text"]) + "\n")
     elif run.get("trigger"):
         supplements = run.get("supplements") or []
@@ -315,6 +319,12 @@ Notion issue：https://www.notion.so/{run['page_id'].replace('-', '')}
             + guidance
             + "--- 相关历史（可能截断）---\n" + run["context"] + "\n"
         )
+    if (flow := run.get("harness")) and not run.get("automatic"):
+        prompt += ("\n--- 项目流程 · 本轮要求 ---\n不要自行点名转派。\n"
+                   + flow["prompt"] + "\n")
+    if run.get("harness") and not run["harness"].get("manual"):
+        prompt += ('若本轮是审查，审查完成用 ready_for_review，在最终验收 JSON 中增加 '
+                   '"review":"approved" 或 "review":"rejected"。无法审查用 needs_attention。\n')
     return prompt
 
 
@@ -351,23 +361,6 @@ def readable_answer(answer):
                 if index + 1 < len(lines) and lines[index + 1].strip() == "```":
                     hidden.update((index - 1, index + 1))
     return "\n".join(line for index, line in enumerate(lines) if index not in hidden).strip()
-
-
-def delegation_request(run, answer):
-    if not answer:
-        return []
-    line = answer.splitlines()[-1]
-    match = re.fullmatch(rf"@({AGENT_ALIAS_PATTERN})[ \t]+(\S.*)", line, re.I)
-    if not match:
-        return []
-    agent = AGENT_ALIASES[re.sub(r"[ \t]+", " ", match[1].lower())]
-    if agent == run["agent"]:
-        return []
-    action = {"kind": "派单", "agent": agent, "task": match[2]}
-    automatic = run.get("automatic", {})
-    if agent == automatic.get("sender"):
-        action.update(kind="续跑", origin=automatic["source"])
-    return [action]
 
 
 class Worker:
@@ -728,6 +721,7 @@ class Worker:
             and not run.get("error")
         )
         run["target_status"] = "待我验收" if succeeded and verdict["task_outcome"] == "ready_for_review" else "需处理"
+        harness.complete(self.config, run, final_reply, succeeded=succeeded)
         run.setdefault("ended_at", now())
         report = (f"运行：{run['id']}\n机器：{run['machine']}\nAgent：{run['agent']}\n"
                   f"会话：{run.get('session_id', '未知')}\n工作目录：{run.get('workspace', '未创建')}\n"
@@ -748,7 +742,8 @@ class Worker:
             if run.get("workspace_ready") and failure is None:
                 answer += (f"\n\n工作区 `{run['workspace']}`，分支 `{run['workspace_branch']}`，"
                            f"起点提交 `{run['workspace_base']}`。")
-            run["actions"] = delegation_request(run, final_reply) if succeeded else []
+            if run.get("harness_summary"):
+                answer += "\n\n" + run["harness_summary"]
             automatic = run.get("automatic")
             if run.get("delivery_format") == "conversation":
                 if automatic:
@@ -758,7 +753,9 @@ class Worker:
             else:
                 run["timeline_answer"] = answer
                 run["timeline_meta"] = f"{format_timeline_time(run['ended_at'])} · {timeline_stage_label(run, succeeded=succeeded)}"
-                if failure is not None:
+                if run.get("harness_summary"):
+                    run["reply_notice"] = run["harness_summary"]
+                elif failure is not None:
                     run["reply_notice"] = format_failure_reply_notice(run, failure)
                 elif automatic:
                     label = "自动" + automatic["kind"]
@@ -1108,9 +1105,20 @@ class Worker:
             return decline(str(error))
         primary = (not trigger) or (target_agent == snapshot["agent"]) or (snapshot["agent"] not in AGENT_NAMES)
         if automatic:
+            if source.get("harness") and (value(raw_page, "状态") != "执行中"
+                                          or value(raw_page, "最近运行 ID") != source["id"]):
+                return None
             if (not self.route_matches(raw_page, source) or
                     not workspace.same_workspace(source, planned)):
                 raise ValueError("项目路由或目录已变化")
+        try:
+            flow = await asyncio.to_thread(
+                harness.prepare,
+                self.config, planned["project_root"], target_agent, source or (history[-1] if history else {}),
+                automatic=automatic, issue=snapshot, trigger=trigger, notion=self.notion,
+            )
+        except ValueError as error:
+            return decline(str(error))
         previous = latest_agent_session_run(history, target_agent)
         if steer_source:
             previous = steer_resume_source(history, steer_source, target_agent)
@@ -1150,7 +1158,8 @@ class Worker:
                 log.info("项目配置正在编辑，本轮跳过 %s", snapshot["project"])
                 return None
             if "properties" in current_project:
-                if project_worktree_provider(current_project["properties"]) != project.get("workspace_provider"):
+                if (project_worktree_provider(current_project["properties"]) != project.get("workspace_provider")
+                        or project_harness(current_project["properties"]) != project.get("harness")):
                     log.info("项目配置正在编辑，本轮跳过 %s", snapshot["project"])
                     return None
             project["instructions"] = instructions
@@ -1282,6 +1291,8 @@ class Worker:
                     if visible_todo:
                         parts.append("可见评论：\n" + "\n".join(text_of(c.get("rich_text", [])) for c in visible_todo)[-24000:])
                     run["context"] = "\n\n".join(part for part in parts if part)
+            if flow:
+                run["harness"] = flow
             if automatic:
                 run["automatic"] = automatic
             self.store.put(run, clear_card_retry=True)
@@ -2080,6 +2091,9 @@ class Worker:
                 source_time = parse_iso(source.get("ended_at")) or parse_iso(source.get("started_at"))
                 if source_time is not None and source_time < reopen_cutoff:
                     continue
+            if source.get("harness") and (source is not history[-1] or value(page, "状态") != "执行中"
+                                          or value(page, "最近运行 ID") != source["id"]):
+                continue
             for action in source.get("actions", []):
                 kind, agent = action["kind"], action["agent"]
                 key = f'auto:{source["id"]}:{kind}'
@@ -2092,7 +2106,7 @@ class Worker:
                         automatic["origin"] = action["origin"]
                     task = ("发起方本轮回复：" + readable_answer(source["answer"])[-48000:]
                             + "\n本次交办：" + action["task"])
-                    if source.get("automatic"):
+                    if source.get("automatic") and not source.get("harness"):
                         task = "上一轮交办：" + source["automatic"]["task"] + "\n" + task
                     automatic["task"] = action["task"]
                     trigger["rich_text"] = [{"plain_text": task}]
@@ -2107,6 +2121,12 @@ class Worker:
                         if self.store.is_card_closed(page["id"]):
                             return False
                         return self.store.triggered(page["id"], key, agent)
+                if source.get("harness"):
+                    current = self.notion.page(page["id"])
+                    if (value(current, "最近运行 ID") == source["id"] and value(current, "状态") == "执行中"
+                            and not current.get("archived") and not current.get("in_trash")):
+                        self.notion.update(page["id"], status="需处理", summary="流程暂停：" + action["stopped"][:150])
+                    return False
                 notice = "stop-" + kind
                 if not source.get("comment_operations", {}).get(notice, {}).get("comment_id"):
                     self.conversation_message(source, notice, f'自动{kind}停止：{action["stopped"]}。可手动 @ Agent 继续。',

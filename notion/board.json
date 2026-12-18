@@ -67,6 +67,10 @@
       "本机目录": {
         "type": "rich_text"
       },
+      "Harness": {
+        "type": "select",
+        "options": ["关闭", "single", "review", "scaffold"]
+      },
       "Worktree": {
         "type": "checkbox",
         "default": false

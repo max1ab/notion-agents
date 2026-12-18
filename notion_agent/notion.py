@@ -201,6 +201,20 @@ def project_key(page):
     return value(page, "项目")
 
 
+def project_harness(properties):
+    if "Harness" not in properties:
+        return None
+    prop = properties["Harness"]
+    if not isinstance(prop, dict) or prop.get("type") != "select":
+        raise ValueError("项目表字段 Harness 必须为 select")
+    selected = prop.get("select")
+    if selected is None:
+        return None
+    if not isinstance(selected, dict) or not selected.get("name"):
+        raise ValueError("项目表字段 Harness 选项无效")
+    return selected["name"]
+
+
 def project_worktree_provider(properties):
     if PROJECTS_WORKTREE_FIELD not in properties:
         return None
@@ -414,6 +428,9 @@ class Notion:
         if PROJECTS_WORKTREE_FIELD in schema and schema[PROJECTS_WORKTREE_FIELD].get("type") != "checkbox":
             self._projects_schema_checked = None
             raise ValueError(f"项目表字段 {PROJECTS_WORKTREE_FIELD} 必须为 checkbox")
+        if "Harness" in schema and schema["Harness"].get("type") != "select":
+            self._projects_schema_checked = None
+            raise ValueError("项目表字段 Harness 必须为 select")
         self._projects_schema_checked = (source_id, monotonic())
 
     def _projects_schema_fresh(self, source_id):
@@ -447,6 +464,7 @@ class Notion:
                         raise ValueError(f"项目表字段 {name} 必须为 {kind}")
                 try:
                     worktree_provider = project_worktree_provider(props)
+                    harness = project_harness(props)
                 except ValueError:
                     self._projects_schema_checked = None
                     raise
@@ -459,6 +477,8 @@ class Notion:
                 entry = {"path": path, "notion_page_id": row["id"],
                          "notion_last_edited_time": row.get("last_edited_time"),
                          "name": name, "machine_id": value(row, "执行机器")}
+                if harness is not None:
+                    entry["harness"] = harness
                 if worktree_provider is not None:
                     entry["workspace_provider"] = worktree_provider
                 if not path or not Path(path).expanduser().is_absolute():
@@ -565,13 +585,17 @@ class Notion:
             dates["end"] = run["ended_at"]
             seconds = max(0, round((datetime.fromisoformat(run["ended_at"].replace("Z", "+00:00"))
                                    - datetime.fromisoformat(run["started_at"].replace("Z", "+00:00"))).total_seconds(), 3))
+        # A completed stage can leave the issue running while its successor waits.
+        result_status = run.get("target_status", "执行中")
+        if run.get("harness") and run.get("actions") and result_status == "执行中":
+            result_status = "待我验收"
         properties = {"执行": {"title": rich(run["snapshot"]["title"] + " · " + run["agent"])},
                       "任务": {"relation": [{"id": run["page_id"]}]},
                       "Agent": {"select": {"name": run["agent"]}}, "执行时间": {"date": dates},
                       "开始时间（原始）": {"rich_text": rich(run["started_at"])},
                       "结束时间（原始）": {"rich_text": rich(run.get("ended_at", ""))},
                       "耗时（秒）": {"number": seconds},
-                      "结果": {"select": {"name": run.get("target_status", "执行中")}},
+                      "结果": {"select": {"name": result_status}},
                       "触发方式": {"select": {"name": ("自动" + run["automatic"]["kind"] if run.get("automatic") else
                                                    "评论续聊" if run.get("trigger") else "任务派单")}},
                       "机器": {"rich_text": rich(run["machine"])}, "运行 ID": {"rich_text": rich(run["id"])}}

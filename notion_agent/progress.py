@@ -126,7 +126,9 @@ def failure_error_summary(run, *, max_chars=200):
 
 
 def format_final_summary(run, delivered_at=None):
-    if run.get("target_status") == "待我验收":
+    if run.get("harness_summary"):
+        base = run["harness_summary"]
+    elif run.get("target_status") == "待我验收":
         base = "已完成，等你验收"
     elif failure_summary := failure_error_summary(run):
         base = failure_summary

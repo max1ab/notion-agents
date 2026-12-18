@@ -188,7 +188,11 @@ Automatic delegation is enabled by default. The agent puts the handoff on the la
 
 Claude can end its reply with `@codex Fix the issues above` to resume the original Codex session. Quoted examples are ignored. The worker labels automatic turns `自动派单` or `自动续跑`.
 
-Handoffs are always enabled on open cards without a fixed turn limit, and do not require a per-card delegation checkbox (any legacy `禁用 Agent 转派` or `允许 Agent 转派` property on older boards is ignored). Manual and external bot mentions remain available on open cards.
+The default `single` workflow enables handoffs on open cards without a fixed turn limit, and do not require a per-card delegation checkbox (any legacy `禁用 Agent 转派` or `允许 Agent 转派` property on older boards is ignored). Manual and external bot mentions remain available on open cards.
+
+### Project workflows (experimental)
+
+Select `Harness` on the Notion project. Leave it blank for `single`, choose [review](notion_agent/harnesses/review.py) for agy development and Codex review, or [scaffold](notion_agent/harnesses/scaffold.py) for a human checkpoint before implementation. A trusted project file at `.notion-agent/harness.py` overrides these choices. Select `关闭` to disable both workflows and automatic handoffs. Review the script before running `python3 -m notion_agent trust-harness /path/to/project` on the worker. [Event API and examples (Chinese)](examples/harness/README.md).
 
 ## Agent settings
 
