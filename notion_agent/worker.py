@@ -60,7 +60,7 @@ from .runners import (
     process_alive,
     parse_events,
 )
-from .store import run_triggers, updates_issue_status
+from .store import recorded_triggers, run_triggers, updates_issue_status
 
 log = logging.getLogger(__name__)
 COMMENT_READ_BATCH_SIZE = 6
@@ -116,7 +116,7 @@ def timeline_stage_label(run, *, succeeded):
     if automatic := run.get("automatic"):
         label = "自动" + automatic["kind"]
         return label if ok else f"{label} · 需处理"
-    if run.get("trigger"):
+    if run.get("trigger") or run.get("resume_session_id"):
         return "续聊回复" if ok else "续聊回复 · 需处理"
     return "首轮交付" if run.get("target_status") == "待我验收" else "首轮回复 · 需处理"
 
@@ -173,6 +173,19 @@ def locked_sessions(history, agent):
 
 def is_session_locked(history, agent, session_id):
     return bool(session_id) and session_id in locked_sessions(history, agent)
+
+
+def latest_agent_session_run(history, agent):
+    """Return the latest run for this agent that established or attempted a session."""
+    return next(
+        (
+            r for r in reversed(history)
+            if r["agent"] == agent
+            and not no_session_created(r)
+            and not (r.get("closed_status") and not (r.get("session_id") or r.get("resume_session_id")))
+        ),
+        None,
+    )
 
 
 def steer_resume_source(history, run_id, agent):
@@ -278,10 +291,10 @@ Notion issue：https://www.notion.so/{run['page_id'].replace('-', '')}
             "原正文和历史回复是上下文，不要重新执行已完成的步骤。"
             "本轮包含接单前连续发给你的多条用户评论：最早一条为主指令，后续按时间顺序为补充，请一并处理。\n"
             if supplements else
-            "原正文和历史回复是上下文，不要重新执行已完成的步骤。本次执行以最新用户评论为准。\n"
+            "原正文和历史回复是上下文，不要重新执行已完成的步骤。本次执行以点名评论及接单前的未点名补充为准。\n"
         )
         prompt += ("\n--- 评论续办 ---\n"
-                   + ("你是本 issue 的主 Agent。\n" if run["primary"] else "你是被点名的 Agent，只完成本次评论要求并回复。\n")
+                   + ("你是本 issue 当前生效的执行人。\n" if run["primary"] else "你是本轮被点名的 Agent，只完成本次评论要求并回复。\n")
                    + ("服务根据你的结果更新状态。\n" if updates_issue_status(run) else "服务在本轮发布你的回复。\n")
                    + guidance
                    + "--- 相关历史（可能截断）---\n" + run.get("context", "")
@@ -289,6 +302,19 @@ Notion issue：https://www.notion.so/{run['page_id'].replace('-', '')}
                    + text_of(run["trigger"].get("rich_text", [])) + "\n")
         for index, supplement in enumerate(supplements, 1):
             prompt += f"\n--- 接单前补充评论 {index} ---\n" + text_of(supplement.get("rich_text", [])) + "\n"
+    elif run.get("context"):
+        heading = "--- 待办续办 ---\n" if run.get("resume_session_id") else "--- 相关上下文 ---\n"
+        guidance = (
+            "原正文和历史回复是上下文，不要重新执行已完成的步骤。"
+            "本轮由「待办」状态触发，请结合最新任务正文、历史回复和可见评论（含未点名的补充）继续处理。\n"
+            if run.get("resume_session_id") else
+            "本轮由「待办」状态触发，请结合最新任务正文、历史回复和可见评论（含未点名的补充）完成任务。\n"
+        )
+        prompt += (
+            "\n" + heading
+            + guidance
+            + "--- 相关历史（可能截断）---\n" + run["context"] + "\n"
+        )
     return prompt
 
 
@@ -602,14 +628,21 @@ class Worker:
         if kind not in ("代码", "调研"):
             return "类型必须为代码或调研"
         try:
-            self.plan_workspace(page, project, history=history)
+            planned = self.plan_workspace(page, project, history=history)
         except ValueError as e:
             return str(e)
         last = self.store.latest_status_run(page["id"])
         if value(page, "最近运行 ID") and (not last or last["id"] != value(page, "最近运行 ID")):
             return "最近运行 ID 不属于本机已结束运行；先对账，不能自动重跑"
-        if not trigger_agent and history and agent != history[0]["agent"]:
-            return "此 issue 的主 Agent 是 " + history[0]["agent"] + "；请在评论中 @ 其他 Agent"
+        if not trigger_agent:
+            if previous := latest_agent_session_run(history, agent):
+                if previous["snapshot"]["project"] != project_key(page) or not workspace.same_workspace(previous, planned):
+                    return "续办的项目或目录已变化；请先人工核对原会话"
+                previous_session = previous.get("session_id") or previous.get("resume_session_id")
+                if not previous_session:
+                    return "原 Agent 会话 ID 缺失，不能保证继续同一会话；请人工核对"
+                if is_session_locked(history, agent, previous_session):
+                    return f"{agent} 原会话已永久锁定，无法继续；请另建任务卡重新开始"
         return ""
 
     def refresh_projects(self, sync=False):
@@ -967,6 +1000,49 @@ class Worker:
         if existing_retry and existing_retry["data"].get("source") == "todo_claim":
             self.store.clear_network_retry("card", page["id"])
 
+    def _todo_comments_context(self, page_id, target_agent, history, raw_comments):
+        if not raw_comments:
+            return [], []
+        sent_ids = self.store.sent_comment_ids(page_id)
+        steers = {(item["comment"]["id"], item["agent"]): item for item in self.store.steers(page_id)}
+        excluded = {
+            key[0] for key, item in steers.items()
+            if item["status"] in ("steered", "continued", "sending", "uncertain")
+        }
+        since = datetime.fromisoformat(self.store.comments_since)
+        reopen_cutoff = self.page_reopen_cutoff(page_id)
+        effective_since = max(since, reopen_cutoff) if reopen_cutoff else since
+
+        def sort_key(comment):
+            parsed = parse_iso(comment.get("created_time"))
+            return parsed if parsed is not None else datetime.min.replace(tzinfo=timezone.utc)
+
+        visible = []
+        consumed = []
+        for comment in sorted(raw_comments, key=sort_key):
+            cid = comment.get("id")
+            if cid in excluded or cid in sent_ids:
+                continue
+            text = text_of(comment.get("rich_text", []))
+            agents = mentioned_agents(text)
+            created = parse_iso(comment.get("created_time"))
+            is_fresh = created is None or created >= effective_since
+            if agents and is_fresh:
+                if target_agent in agents:
+                    if cid and not self.store.triggered(page_id, cid, target_agent):
+                        item = steers.get((cid, target_agent))
+                        if item is None or (
+                            item["status"] == "followup"
+                            and steer_resume_source(history, item["run_id"], target_agent) is not None
+                        ):
+                            consumed.append(comment)
+                    visible.append(comment)
+                    continue
+                if any(cid and not self.store.triggered(page_id, cid, other) for other in agents):
+                    continue
+            visible.append(comment)
+        return visible, consumed
+
     async def accept(self, page, trigger=None, agent=None, comments=(), *, supplements=(), background=False,
                      automatic=None, source=None, steer_source=None):
         # Re-read full input immediately before local claim, no shell interpolation.
@@ -1010,50 +1086,41 @@ class Worker:
         except ValueError as error:
             return decline(str(error))
         raw_images = [*body_images, *parent_images]
-        if not body.strip() and not trigger:
+        history = self.store.history(page["id"])
+        if not body.strip() and not trigger and not history:
             return decline("任务正文不能为空")
         snapshot = task_snapshot(page, body)
         target_agent = agent or snapshot["agent"]
         if image_error := self.check_image_capability(target_agent, raw_images):
             return decline(image_error)
-        history = self.store.history(page["id"])
         try:
             planned = self.plan_workspace(page, self.config.projects[snapshot["project"]], history=history)
         except ValueError as error:
             return decline(str(error))
-        owner = history[0]["agent"] if history else (agent or snapshot["agent"])
-        primary = not trigger or agent == owner
+        primary = (not trigger) or (target_agent == snapshot["agent"]) or (snapshot["agent"] not in AGENT_NAMES)
         if automatic:
             if (not self.route_matches(raw_page, source) or
                     not workspace.same_workspace(source, planned)):
                 raise ValueError("项目路由或目录已变化")
-        previous = next(
-            (
-                r for r in reversed(history)
-                if r["agent"] == agent
-                and not no_session_created(r)
-                and not (r.get("closed_status") and not (r.get("session_id") or r.get("resume_session_id")))
-            ),
-            None,
-        ) if trigger else None
+        previous = latest_agent_session_run(history, target_agent)
         if steer_source:
-            previous = steer_resume_source(history, steer_source, agent)
+            previous = steer_resume_source(history, steer_source, target_agent)
             if not previous:
-                raise ValueError("补充指令所绑定的原会话无法确认")
+                return decline("补充指令所绑定的原会话无法确认")
         if automatic and automatic["kind"] == "续跑":
             previous = self.store.get(automatic["origin"])
-            if not previous or not previous.get("session_id") or previous["page_id"] != page["id"] or previous["agent"] != agent:
+            if not previous or not previous.get("session_id") or previous["page_id"] != page["id"] or previous["agent"] != target_agent:
                 raise ValueError("发起方原会话缺失")
-            if is_session_locked(history, agent, previous.get("session_id")):
+            if is_session_locked(history, target_agent, previous.get("session_id")):
                 raise ValueError("发起方原会话已永久锁定，无法继续；请另建任务卡重新开始")
         if previous and (previous["snapshot"]["project"] != snapshot["project"]
                          or not workspace.same_workspace(previous, planned)):
-            raise ValueError("评论续办的项目或目录已变化；请先人工核对原会话")
+            return decline("续办的项目或目录已变化；请先人工核对原会话")
         previous_session = (previous.get("session_id") or previous.get("resume_session_id")) if previous else None
         if previous and not previous_session:
-            raise ValueError("原 Agent 会话 ID 缺失，不能保证继续同一会话；请人工核对")
-        if previous and is_session_locked(history, agent, previous_session):
-            raise ValueError(f"{agent} 原会话已永久锁定，无法继续；请另建任务卡重新开始")
+            return decline("原 Agent 会话 ID 缺失，不能保证继续同一会话；请人工核对")
+        if previous and is_session_locked(history, target_agent, previous_session):
+            return decline(f"{target_agent} 原会话已永久锁定，无法继续；请另建任务卡重新开始")
         guide = ""
         if self.config.agent_guide_page_id:
             try:
@@ -1136,18 +1203,23 @@ class Worker:
                 claim_wait_seconds = elapsed_seconds(trigger_created_at, started_at)
             elif card_retry:
                 claim_wait_seconds = elapsed_seconds(card_retry["first_failed_at"], started_at)
+            listed_comments = None
             initial_comments = {}
             try:
-                initial_comments["initial_comment_ids"] = [comment["id"] for comment in self.notion.list_comments(page["id"])]
+                listed_comments = self.notion.list_comments(page["id"])
+                initial_comments["initial_comment_ids"] = [comment["id"] for comment in listed_comments]
             except NotionError as error:
+                if not automatic:
+                    raise
                 log.warning("启动前无法建立评论基线：%s", error)
             run_dir.mkdir(parents=True, mode=0o700)
             run = {"id": run_id, "page_id": page["id"], "phase": "claimed", "snapshot": snapshot,
                    "snapshot_hash": fingerprint(snapshot), "machine": self.config.machine_id,
-                   "agent": agent or snapshot["agent"], "agent_settings": self.config.agents[agent or snapshot["agent"]],
+                   "agent": target_agent, "agent_settings": self.config.agents[target_agent],
                    "project_settings": project,
                    "run_dir": str(run_dir), "started_at": started_at, "delivery_format": "page_timeline",
                    "workspace_guide": {"page_id": self.config.agent_guide_page_id, "content": guide},
+                   "resume_session_id": previous_session,
                    **planned, **initial_comments}
             if trigger_created_at:
                 run["trigger_created_at"] = trigger_created_at
@@ -1175,8 +1247,32 @@ class Worker:
                 run["agent"], run["agent_settings"], self.config.permissions
             )
             if trigger and not automatic:
+                # Include unaddressed additions made after the scan snapshot, but
+                # leave later @ requests to their own serialized dispatch.
+                known_ids = {c.get("id") for c in comments}
+                known_ids.update(t.get("id") for t in (trigger, *supplements))
+                sent_ids = self.store.sent_comment_ids(page["id"])
+                excluded_ids = {item["comment"]["id"] for item in self.store.steers(page["id"])
+                                if item["status"] in ("steered", "continued", "sending", "uncertain")}
+                comments = list(comments) + [c for c in listed_comments
+                    if c.get("id") not in known_ids | sent_ids | excluded_ids
+                    and not mentioned_agents(text_of(c.get("rich_text", [])))]
                 run["context"] = ("\n\n".join(f"{r['agent']}：{readable_answer(r.get('answer', ''))}" for r in history)[-48000:]
                            + "\n\n可见评论：\n" + "\n".join(text_of(c.get("rich_text", [])) for c in comments)[-24000:])
+            elif not trigger and not automatic:
+                visible_todo, consumed = self._todo_comments_context(
+                    page["id"], target_agent, history,
+                    listed_comments if listed_comments is not None else comments,
+                )
+                if consumed:
+                    run["consumed_triggers"] = consumed
+                if history or visible_todo:
+                    parts = []
+                    if history:
+                        parts.append("\n\n".join(f"{r['agent']}：{readable_answer(r.get('answer', ''))}" for r in history)[-48000:])
+                    if visible_todo:
+                        parts.append("可见评论：\n" + "\n".join(text_of(c.get("rich_text", [])) for c in visible_todo)[-24000:])
+                    run["context"] = "\n\n".join(part for part in parts if part)
             if automatic:
                 run["automatic"] = automatic
             self.store.put(run, clear_card_retry=True)
@@ -1538,14 +1634,23 @@ class Worker:
                 self.record_global_scan_failure("扫描任务列表", error)
             raise
         page_cache = {row["id"].replace("-", ""): row for row in rows}
+        claimed_pages = set()
+        comments_by_page = {}
         if not dry_run:
-            stop = await self.scan_comments(rows, background=background, page_cache=page_cache)
+            stop = await self.scan_comments(
+                rows, background=background, page_cache=page_cache,
+                claimed_pages=claimed_pages, comments_by_page=comments_by_page,
+            )
             self.clear_global_scan_failure()
             if stop:
                 return []
         result = []
         for page in rows:
+            if page["id"] in claimed_pages:
+                continue
             if value(page, "状态") != "待办" or page.get("archived") or page.get("in_trash"):
+                continue
+            if not dry_run and page["id"] not in comments_by_page:
                 continue
             eligible_before_body = False
             try:
@@ -1563,7 +1668,7 @@ class Worker:
                                 _, parent_images = self.read_body_and_images(
                                     page["direct_parent"]["id"], start_index=len(body_images) + 1, source="parent"
                                 )
-                            if not body.strip():
+                            if not body.strip() and not self.store.history(page["id"]):
                                 reason = "任务正文不能为空"
                             elif image_error := self.check_image_capability(assignee(page), [*body_images, *parent_images]):
                                 reason = image_error
@@ -1593,7 +1698,7 @@ class Worker:
                 if reason:
                     self.reject(page, reason)
                     continue
-                declined = await self.accept(page, background=background)
+                declined = await self.accept(page, comments=comments_by_page.get(page["id"], ()), background=background)
                 if declined:
                     entry.update(eligible=False, reason=declined)
             except Exception as error:
@@ -1668,7 +1773,7 @@ class Worker:
             return
         known = {(item["comment"]["id"], item["agent"]): item for item in self.store.steers(page_id)}
         sent = self.store.sent_comment_ids(page_id)
-        trigger_ids = {t["id"] for t in run_triggers(run)}
+        trigger_ids = {t["id"] for t in recorded_triggers(run)}
         comments = await asyncio.to_thread(self.notion.list_comments, page_id)
         for comment in comments:
             if (comment["id"] in sent or comment["id"] in trigger_ids or
@@ -1741,7 +1846,7 @@ class Worker:
         else:
             self.notion.post_comment(*params, display_name="调度程序")
 
-    async def scan_comments(self, rows, *, background, page_cache=None):
+    async def scan_comments(self, rows, *, background, page_cache=None, claimed_pages=None, comments_by_page=None):
         """Scan comments on the current queue snapshot. Return true to stop this scan."""
         since = datetime.fromisoformat(self.store.comments_since)
         current_time = datetime.now(timezone.utc)
@@ -1790,13 +1895,22 @@ class Worker:
                     if isinstance(result, BaseException):
                         raise result
                     page, comments = result
+                    if comments_by_page is not None:
+                        comments_by_page[page["id"]] = comments
                     if background and self.project_busy(page):
                         continue
-                    if await self.scan_page_comments(page, comments, since, background) and not background:
-                        return True
+                    if await self.scan_page_comments(page, comments, since, background):
+                        if claimed_pages is not None:
+                            claimed_pages.add(page["id"])
+                        if not background:
+                            return True
                 except Exception as error:
+                    if comments_by_page is not None:
+                        comments_by_page.pop(page["id"], None)
                     log.error("任务 %s 评论处理失败，只影响该任务：%s: %s", page["id"], type(error).__name__, error)
                     if len(self.store.history(page["id"])) != claimed:
+                        if claimed_pages is not None:
+                            claimed_pages.add(page["id"])
                         return True
                     if isinstance(error, NotionError) and not getattr(error, "_recorded_card_claim_retry", False):
                         self.record_card_claim_retry(
@@ -1872,7 +1986,7 @@ class Worker:
             if steer_run_id is not None:
                 source = steer_resume_source(history, steer_run_id, entry_agent)
                 return ("unavailable", None) if source is None else ("session", source["id"])
-            normal = next((r for r in reversed(history) if r["agent"] == entry_agent and not no_session_created(r)), None)
+            normal = latest_agent_session_run(history, entry_agent)
             return ("session", normal["id"] if normal else None)
 
         index = 0
@@ -1911,7 +2025,9 @@ class Worker:
                     extra["item"] = extra_item
             batch_comments = [e["item"]["comment"] if e["item"] else e["comment"] for e in batch]
             batch_ids = {c["id"] for c in batch_comments}
-            context_comments = [c for c in visible[:batch[-1]["visible_count"]] if c["id"] not in batch_ids]
+            context_comments = [c for i, c in enumerate(visible) if c["id"] not in batch_ids
+                                and (i < batch[-1]["visible_count"]
+                                     or not mentioned_agents(text_of(c.get("rich_text", []))))]
             steer_source = next((e["item"]["run_id"] for e in batch if e["item"]), None)
             try:
                 await self.accept(page, batch_comments[0], agent, context_comments,

@@ -2076,7 +2076,7 @@ print(json.dumps({"type": "result", "subtype": "success", "session_id": "claude-
         self.assertEqual(run["resume_session_id"], "actual-session")
         prompt = prompt_for(run)
         self.assertIn("前一条评论里的任务正文", prompt)
-        self.assertNotIn("触发之后发出的补充", prompt)
+        self.assertIn("触发之后发出的补充", prompt)
 
     async def test_memory_checkbox_is_sampled_again_for_each_comment(self):
         self.config.agents["Codex"]["disable_memory_args"] = ["--disable", "plugins", "--disable", "hooks", "--disable", "memories"]
@@ -2591,7 +2591,17 @@ sys.exit(1)
         self.config.agents["Claude Code"]["enabled"] = True
         await self.worker().scan()
         self.assertEqual(self.calls, 1)
-        self.assertTrue(self.store.all()[0]["primary"])
+        first = self.store.all()[0]
+        self.assertEqual(first["agent"], "Claude Code")
+        self.assertFalse(first["primary"])
+        # Comment @ only targeted Claude for that turn; moving the card to 待办 still dispatches default assignee Codex.
+        self.notion.update("page-1", status="待办")
+        await self.worker().scan()
+        self.assertEqual(self.calls, 2)
+        second = self.store.all()[1]
+        self.assertEqual(second["agent"], "Codex")
+        self.assertTrue(second["primary"])
+        self.assertIsNone(second["resume_session_id"])
 
     async def test_comment_dry_run_has_no_writes_or_execution(self):
         self.incoming("@codex 检查")
@@ -2918,14 +2928,367 @@ sys.exit(1)
         self.assertEqual(self.store.all()[-1]["resume_session_id"], "actual-session")
         self.assertEqual(self.calls, 2)
 
-    async def test_issue_owner_does_not_change_via_dropdown(self):
-        await self.worker().scan()
+    async def test_todo_dispatch_follows_current_assignee_and_reuses_per_agent_sessions(self):
         self.config.agents["Claude Code"]["command"] = "/usr/bin/true"
+        self.config.agents["agy"] = {"command": "/usr/bin/true", "enabled": True}
+        agent_sessions = {"Codex": "codex-sess-1", "Claude Code": "claude-sess-1", "agy": "agy-sess-1"}
+        prompts = []
+
+        async def per_agent_runner(config, run, store):
+            self.calls += 1
+            prompts.append((run["agent"], run.get("resume_session_id"), (Path(run["run_dir"]) / "prompt.txt").read_text()))
+            sid = run.get("resume_session_id") or agent_sessions[run["agent"]]
+            run.update(
+                exit_code=0,
+                protocol_success=True,
+                session_id=sid,
+                answer=f'{run["agent"]} 第 {self.calls} 轮完成。\n{{"task_outcome":"ready_for_review","tests":"通过","limitations":""}}',
+            )
+
+        worker = Worker(self.config, self.notion, self.store, per_agent_runner)
+
+        # 1. Codex first claim via 待办 creates Codex's session.
+        await worker.scan()
+        r1 = self.store.latest("page-1")
+        self.assertEqual(r1["agent"], "Codex")
+        self.assertIsNone(r1["resume_session_id"])
+        self.assertEqual(r1["session_id"], "codex-sess-1")
+        self.assertTrue(r1["primary"])
+
+        # 2. Comment @claude creates Claude's independent session without changing default assignee (Codex).
+        self.incoming("@claude 请协作审查当前实现", "c-review")
+        await worker.scan()
+        r2 = self.store.latest("page-1")
+        self.assertEqual(r2["agent"], "Claude Code")
+        self.assertIsNone(r2["resume_session_id"])
+        self.assertEqual(r2["session_id"], "claude-sess-1")
+        self.assertFalse(r2["primary"])
+        self.assertEqual(value(self.notion.p, "执行 Agent"), "Codex")
+
+        # 3. Edit body, add an unmentioned supplement comment, and set 待办 -> resumes Codex's session with latest body + comments.
+        self.notion.body_text = "最新正文：补充第 2 条验收条件"
+        self.incoming("未点名补充：记得检查边界条件", "c-note-1")
+        self.notion.update("page-1", status="待办")
+        await worker.scan()
+        r3 = self.store.latest("page-1")
+        self.assertEqual(r3["agent"], "Codex")
+        self.assertNotEqual(r3["id"], r1["id"])
+        self.assertNotEqual(r3["id"], r2["id"])
+        self.assertEqual(r3["resume_session_id"], "codex-sess-1")
+        self.assertTrue(r3["primary"])
+        self.assertIn("续聊回复", r3["timeline_meta"])
+        p3 = prompts[-1][2]
+        self.assertIn("最新正文：补充第 2 条验收条件", p3)
+        self.assertIn("Claude Code 第 2 轮完成", p3)
+        self.assertIn("@claude 请协作审查当前实现", p3)
+        self.assertIn("未点名补充：记得检查边界条件", p3)
+        self.assertNotIn("开始处理这个任务", p3)
+
+        # 4. Change assignee to Claude Code and set 待办 -> resumes Claude's existing session!
+        self.notion.p["properties"]["执行 Agent"]["select"]["name"] = "Claude Code"
+        self.notion.body_text = "最新正文：由 Claude 接手收尾"
+        self.incoming("未点名补充：顺便核对文档", "c-note-2")
+        self.notion.update("page-1", status="待办")
+        await worker.scan()
+        r4 = self.store.latest("page-1")
+        self.assertEqual(r4["agent"], "Claude Code")
+        self.assertNotEqual(r4["id"], r3["id"])
+        self.assertEqual(r4["resume_session_id"], "claude-sess-1")
+        self.assertTrue(r4["primary"])
+        p4 = prompts[-1][2]
+        self.assertIn("最新正文：由 Claude 接手收尾", p4)
+        self.assertIn("Codex 第 3 轮完成", p4)
+        self.assertIn("未点名补充：顺便核对文档", p4)
+
+        # 5. Switch assignee back to Codex and set 待办 -> still resumes Codex's original session.
+        self.notion.p["properties"]["执行 Agent"]["select"]["name"] = "Codex"
+        self.notion.update("page-1", status="待办")
+        await worker.scan()
+        r5 = self.store.latest("page-1")
+        self.assertEqual(r5["agent"], "Codex")
+        self.assertEqual(r5["resume_session_id"], "codex-sess-1")
+        self.assertTrue(r5["primary"])
+
+        # 6. Switch assignee to agy (first time on this card) and set 待办 -> creates new session with prior context, then reuses it.
+        self.notion.p["properties"]["执行 Agent"]["select"]["name"] = "agy"
+        self.notion.update("page-1", status="待办")
+        await worker.scan()
+        r6 = self.store.latest("page-1")
+        self.assertEqual(r6["agent"], "agy")
+        self.assertIsNone(r6["resume_session_id"])
+        self.assertEqual(r6["session_id"], "agy-sess-1")
+        self.assertIn("Claude Code 第 4 轮完成", prompts[-1][2])
+        self.assertIn("未点名补充：顺便核对文档", prompts[-1][2])
+
+        self.notion.update("page-1", status="待办")
+        await worker.scan()
+        r7 = self.store.latest("page-1")
+        self.assertEqual(r7["agent"], "agy")
+        self.assertEqual(r7["resume_session_id"], "agy-sess-1")
+        self.assertEqual(self.calls, 7)
+        self.assertEqual(len({r["id"] for r in self.store.history("page-1")}), 7)
+
+    async def test_todo_dispatch_respects_effective_assignee_inheritance_and_manual_assignees(self):
+        self.enable_claude()
+        self.notion.parent_property = "父任务"
+        self.notion.p["properties"].pop("执行 Agent", None)
+        self.notion.p["properties"]["执行人"] = {"type": "select", "select": {"name": "Codex"}}
+        self.notion.update("page-1", status="草稿")
+
+        child = page(agent="Codex")
+        child["id"] = "child-1"
+        child["properties"]["任务"] = {"type": "title", "title": rich("子卡")}
+        child["properties"].pop("执行 Agent", None)
+        child["properties"]["执行人"] = {"type": "select", "select": None}
+        child["properties"]["父任务"] = {"type": "relation", "relation": [{"id": "page-1"}]}
+        self.notion.extra_pages["child-1"] = child
+        child_comments = []
+        self.notion.list_comments = lambda page_id: list(child_comments) if page_id == "child-1" else []
+
+        sessions = {"Codex": "child-codex-s1", "Claude Code": "child-claude-s1"}
+
+        async def runner(config, run, store):
+            self.calls += 1
+            sid = run.get("resume_session_id") or sessions[run["agent"]]
+            run.update(exit_code=0, protocol_success=True, session_id=sid,
+                       answer='完成\n{"task_outcome":"ready_for_review","tests":"通过","limitations":""}')
+
+        worker = Worker(self.config, self.notion, self.store, runner)
+
+        # Child inherits Codex -> creates child-codex-s1.
+        await worker.scan()
+        self.assertEqual(self.calls, 1)
+        self.assertEqual(self.store.latest("child-1")["agent"], "Codex")
+        self.assertIsNone(self.store.latest("child-1")["resume_session_id"])
+
+        # @claude on child creates child-claude-s1 without changing inherited assignee.
+        child_comments.append({
+            "id": "child-c1", "discussion_id": "d-child",
+            "created_time": "2099-01-01T00:01:00.000Z",
+            "rich_text": rich("@claude 协助看下子卡"),
+        })
+        await worker.scan()
+        self.assertEqual(self.calls, 2)
+        self.assertEqual(self.store.latest("child-1")["agent"], "Claude Code")
+        self.assertIsNone(self.store.latest("child-1")["resume_session_id"])
+
+        # Change parent assignee to Claude Code, set child back to 待办 -> child inherits Claude Code and resumes child-claude-s1.
+        self.notion.p["properties"]["执行人"]["select"] = {"name": "Claude Code"}
+        self.notion.update("child-1", status="待办")
+        await worker.scan()
+        self.assertEqual(self.calls, 3)
+        self.assertEqual(self.store.latest("child-1")["agent"], "Claude Code")
+        self.assertEqual(self.store.latest("child-1")["resume_session_id"], "child-claude-s1")
+
+        # Set child assignee to None (overrides parent) and set 待办 -> not automatically dispatched.
+        child["properties"]["执行人"]["select"] = {"name": "None"}
+        self.notion.update("child-1", status="待办")
+        writes_before = len(self.notion.writes)
+        await worker.scan()
+        self.assertEqual(self.calls, 3)
+        self.assertEqual(value(child, "状态"), "待办")
+        self.assertEqual(len(self.notion.writes), writes_before)
+
+        # Explicit @codex mention on None-assigned child still works and resumes child-codex-s1.
+        child_comments.append({
+            "id": "child-c2", "discussion_id": "d-child",
+            "created_time": "2099-01-01T00:02:00.000Z",
+            "rich_text": rich("@codex 继续收尾"),
+        })
+        await worker.scan()
+        self.assertEqual(self.calls, 4)
+        self.assertEqual(self.store.latest("child-1")["agent"], "Codex")
+        self.assertEqual(self.store.latest("child-1")["resume_session_id"], "child-codex-s1")
+
+    async def test_simultaneous_todo_and_comment_avoids_duplicate_dispatch(self):
+        self.enable_claude()
+        worker = self.worker()
+
+        # Case A: Card in 待办 (Codex) + @codex comment simultaneously in background mode -> runs once, no duplicate.
+        self.incoming("@codex 请优先处理这个问题", "c-sim-1")
+        await worker.scan(background=True)
+        for _, job in list(worker.jobs.values()):
+            await job
+        await worker.scan(background=True)
+        for _, job in list(worker.jobs.values()):
+            await job
+        self.assertEqual(self.calls, 1)
+        self.assertEqual(len(self.store.history("page-1")), 1)
+        self.assertEqual(self.store.latest("page-1")["trigger"]["id"], "c-sim-1")
+
+        # Case B: Card in 待办 (Codex) + @claude comment simultaneously -> runs Claude once, does not also run Codex.
+        self.notion.update("page-1", status="待办")
+        self.incoming("@claude 先帮我 review", "c-sim-2")
+        await worker.scan(background=True)
+        for _, job in list(worker.jobs.values()):
+            await job
+        await worker.scan(background=True)
+        for _, job in list(worker.jobs.values()):
+            await job
+        self.assertEqual(self.calls, 2)
+        self.assertEqual(self.store.latest("page-1")["agent"], "Claude Code")
+        self.assertEqual(value(self.notion.p, "状态"), "待我验收")
+        self.assertEqual(value(self.notion.p, "执行 Agent"), "Codex")
+
+        # Case C: Mid-scan race where @codex arrives after scan_comments read comments, right before 待办 accept().
+        self.notion.update("page-1", status="待办")
+        original_list = self.notion.list_comments
+        race_calls = 0
+
+        def racing_list_comments(page_id):
+            nonlocal race_calls
+            race_calls += 1
+            if race_calls == 2:
+                self.incoming("@codex 竞态窗口内的补充指令", "c-race-codex")
+            return original_list(page_id)
+
+        self.notion.list_comments = racing_list_comments
+        try:
+            await worker.scan()
+        finally:
+            self.notion.list_comments = original_list
+        self.assertEqual(self.calls, 3)
+        race_run = self.store.latest("page-1")
+        self.assertEqual(race_run["agent"], "Codex")
+        self.assertEqual(race_run["resume_session_id"], "actual-session")
+        self.assertTrue(self.store.triggered("page-1", "c-race-codex", "Codex"))
+        self.assertIn("@codex 竞态窗口内的补充指令", (Path(race_run["run_dir"]) / "prompt.txt").read_text())
+
+        # Next scan must NOT re-dispatch the already-consumed @codex comment.
+        await worker.scan()
+        self.assertEqual(self.calls, 3)
+
+        # Case D: Mid-scan race where @claude arrives between scan_comments and Codex's 待办 accept() -> not swallowed.
+        self.notion.update("page-1", status="待办")
+        race_calls = 0
+
+        def racing_other_agent(page_id):
+            nonlocal race_calls
+            race_calls += 1
+            if race_calls == 2:
+                self.incoming("@claude 竞态窗口内的跨 Agent 评论", "c-race-claude")
+            return original_list(page_id)
+
+        self.notion.list_comments = racing_other_agent
+        try:
+            await worker.scan()
+        finally:
+            self.notion.list_comments = original_list
+        self.assertEqual(self.calls, 4)
+        codex_run = self.store.latest("page-1")
+        self.assertEqual(codex_run["agent"], "Codex")
+        self.assertFalse(self.store.triggered("page-1", "c-race-claude", "Claude Code"))
+        self.assertNotIn("@claude 竞态窗口内的跨 Agent 评论", (Path(codex_run["run_dir"]) / "prompt.txt").read_text())
+
+        # Next scan dispatches Claude cleanly for that comment.
+        await worker.scan()
+        self.assertEqual(self.calls, 5)
+        self.assertEqual(self.store.latest("page-1")["agent"], "Claude Code")
+        self.assertEqual(self.store.latest("page-1")["trigger"]["id"], "c-race-claude")
+
+        # Case E: Fast-finishing background comment run on a 待办 card is skipped by the same scan's 待办 loop.
+        self.add_card("page-2", "demo")
+        self.notion.card("page-2")["properties"]["状态"]["status"]["name"] = "草稿"
+        self.notion.update("page-1", status="待办")
+        self.incoming("@codex 快速完成的并发评论", "c-fast-bg")
+        await worker.scan(background=True)
+        for _, job in list(worker.jobs.values()):
+            await job
+        self.assertEqual(self.calls, 6)
+        self.assertEqual(self.store.latest("page-1")["trigger"]["id"], "c-fast-bg")
+
+    async def test_todo_session_reuse_preserves_worktree_lock_missing_session_terminal_and_serial(self):
+        self.enable_claude()
+        self.enable_fake_worktrees(write_config=False)
+        remote = self.relation_project()
+        remote["project-1"]["worktree"] = True
+
+        # 1. Codex binds worktree on first claim; toggling Worktree off still keeps Claude's 待办 in the same worktree.
+        await self.worker().scan()
+        r1 = self.store.latest("page-1")
+        self.assertTrue(r1.get("workspace_ready"))
+        bound_ws = r1["workspace"]
+        bound_branch = r1["workspace_branch"]
+
+        remote["project-1"]["worktree"] = False
         self.notion.p["properties"]["执行 Agent"]["select"]["name"] = "Claude Code"
         self.notion.update("page-1", status="待办")
         await self.worker().scan()
-        self.assertEqual(self.calls, 1)
-        self.assertIn("主 Agent 是 Codex", value(self.notion.p, "运行摘要"))
+        r2 = self.store.latest("page-1")
+        self.assertEqual(r2["agent"], "Claude Code")
+        self.assertEqual(r2["workspace"], bound_ws)
+        self.assertEqual(r2["workspace_branch"], bound_branch)
+
+        # 2. Locked Codex session blocks 待办 for Codex (dry-run & scan), while Claude Code on the same card stays usable.
+        locked_run = {
+            **copy.deepcopy(r1),
+            "id": "codex-locked-run",
+            "session_locked": True,
+            "locked_session_id": r1["session_id"],
+        }
+        self.store.put(locked_run)
+        self.notion.update("page-1", status="待办", run_id=locked_run["id"])
+        self.notion.p["properties"]["执行 Agent"]["select"]["name"] = "Codex"
+        dry = await self.worker().scan(dry_run=True)
+        self.assertFalse(dry[0]["eligible"])
+        self.assertIn("原会话已永久锁定", dry[0]["reason"])
+        calls_before = self.calls
+        await self.worker().scan()
+        self.assertEqual(self.calls, calls_before)
+        self.assertEqual(value(self.notion.p, "状态"), "草稿")
+        self.assertIn("原会话已永久锁定", value(self.notion.p, "运行摘要"))
+
+        self.notion.p["properties"]["执行 Agent"]["select"]["name"] = "Claude Code"
+        self.notion.update("page-1", status="待办")
+        await self.worker().scan()
+        self.assertEqual(self.calls, calls_before + 1)
+        self.assertEqual(self.store.latest("page-1")["agent"], "Claude Code")
+        self.assertEqual(self.store.latest("page-1")["resume_session_id"], r2["session_id"])
+
+        # 3. Missing session ID on Claude blocks 待办 back to 草稿 without launching CLI.
+        broken = self.store.latest("page-1")
+        broken["session_id"] = None
+        broken["resume_session_id"] = None
+        self.store.put(broken)
+        self.notion.update("page-1", status="待办")
+        await self.worker().scan()
+        self.assertEqual(self.calls, calls_before + 1)
+        self.assertEqual(value(self.notion.p, "状态"), "草稿")
+        self.assertIn("会话 ID 缺失", value(self.notion.p, "运行摘要"))
+
+        # Restore Claude session ID and test terminal close + reopen + same-card serial.
+        broken["session_id"] = r2["session_id"]
+        broken["resume_session_id"] = r2["session_id"]
+        self.store.put(broken)
+        self.notion.update("page-1", status="完成")
+        self.incoming("@claude 关闭期间旧评论", "c-closed-period", created="2026-12-10T10:05:00Z")
+        with patch("notion_agent.worker.datetime", wraps=datetime) as clock:
+            clock.now.return_value = datetime(2026, 12, 10, 10, 10, 0, tzinfo=timezone.utc)
+            await self.worker().scan()
+        self.assertEqual(self.calls, calls_before + 1)
+
+        # Reopen to 待办 -> old closed-period comment is ignored; Claude runs via 待办 and blocks concurrent @agy/codex until done.
+        self.notion.p["last_edited_time"] = "2026-12-10T10:15:00Z"
+        self.notion.update("page-1", status="待办")
+        started, release = asyncio.Event(), asyncio.Event()
+
+        async def slow_runner(config, run, store):
+            started.set()
+            await release.wait()
+            await self.fake_runner(config, run, store)
+
+        worker = Worker(self.config, self.notion, self.store, slow_runner)
+        await worker.scan(background=True)
+        await asyncio.wait_for(started.wait(), 1)
+        self.assertEqual(len(worker.jobs), 1)
+        self.incoming("@claude 运行中并发检查", "c-while-busy")
+        await worker.scan(background=True)
+        self.assertEqual(len(worker.jobs), 1)
+        release.set()
+        for _, job in list(worker.jobs.values()):
+            await job
+        self.assertFalse(self.store.triggered("page-1", "c-closed-period", "Claude Code"))
+        self.assertEqual(self.store.latest("page-1")["resume_session_id"], r2["session_id"])
 
     def relation_project(self):
         self.notion.project_property_type = "relation"
@@ -3597,6 +3960,63 @@ sys.exit(1)
         self.assertTrue(claimed)
         self.assertTrue(self.store.triggered("page-1", "first-comment", "Codex"))
         self.assertFalse(self.store.triggered("page-2", "second-comment", "Codex"))
+
+    async def test_comment_dispatch_includes_unmentioned_additions_before_claim(self):
+        await self.worker().scan()
+        self.incoming("@codex 请处理", "request")
+        self.incoming("扫描时的补充", "note")
+        original_list = self.notion.list_comments
+        calls = 0
+
+        def list_with_late_note(page_id):
+            nonlocal calls
+            calls += 1
+            if calls == 2:
+                self.incoming("接单前的补充", "late-note")
+            return original_list(page_id)
+
+        self.notion.list_comments = list_with_late_note
+        await self.worker().scan()
+        run = self.store.latest("page-1")
+        prompt = (Path(run["run_dir"]) / "prompt.txt").read_text()
+        self.assertIn("扫描时的补充", prompt)
+        self.assertIn("接单前的补充", prompt)
+
+    async def test_todo_waits_for_comment_reads_then_processes_racing_mention_once(self):
+        original_list = self.notion.list_comments
+        calls = 0
+
+        def failed_scan(page_id):
+            nonlocal calls
+            calls += 1
+            raise NotionError("comment scan unavailable")
+
+        self.notion.list_comments = failed_scan
+        await self.worker().scan()
+        self.assertEqual(self.calls, 0)
+        self.assertEqual(calls, 1)
+        self.assertEqual(value(self.notion.p, "状态"), "待办")
+
+        calls = 0
+        def failed_claim_read(page_id):
+            nonlocal calls
+            calls += 1
+            if calls == 2:
+                self.incoming("@codex 竞态中的请求", "racing-request")
+                raise NotionError("claim comment read unavailable")
+            return original_list(page_id)
+
+        self.notion.list_comments = failed_claim_read
+        await self.worker().scan()
+        self.assertEqual(self.calls, 0)
+        self.assertFalse(self.store.triggered("page-1", "racing-request", "Codex"))
+        self.assertEqual(value(self.notion.p, "状态"), "待办")
+
+        self.notion.list_comments = original_list
+        await self.worker().scan()
+        await self.worker().scan()
+        self.assertEqual(self.calls, 1)
+        self.assertTrue(self.store.triggered("page-1", "racing-request", "Codex"))
 
     async def test_list_comments_failure_stays_local_until_comment_confirmed_and_clears_when_idle(self):
         self.store.db.execute("UPDATE metadata SET value=? WHERE key='comments_since'",
