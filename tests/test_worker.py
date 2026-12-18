@@ -1072,6 +1072,7 @@ assert args[:3] == ["--mode", "auto", "--sandbox"]
 settings = json.loads(args[args.index("--settings") + 1])
 assert settings["enableTerminalSandbox"] is True
 assert settings["allowNonWorkspaceAccess"] is False
+assert settings["toolPermission"] == "proceed-in-sandbox"
 assert settings["permissions"] == {"ask": ["command(git push)"]}
 for flag in ["--input-format", "--output-format"]:
     assert args[args.index(flag) + 1] == "stream-json"

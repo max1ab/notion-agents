@@ -40,6 +40,7 @@ from .notion import (
     NotionError,
     NotionRequestRejected,
 )
+from .permissions import resolve_permission_policy
 from .progress import (
     ProgressStream,
     PROGRESS_MESSAGE,
@@ -397,10 +398,11 @@ class Worker:
             mtime = os.stat(binary).st_mtime_ns
         except OSError:
             mtime = None
-        key = (binary, mtime, json.dumps(settings.get("permissions", {}), sort_keys=True))
+        policy = resolve_permission_policy("agy", settings, self.config.permissions)
+        key = (binary, mtime, json.dumps(policy, sort_keys=True))
         if key not in self._agy_image_cap_cache:
             env = child_environment(self.config, "agy", settings)
-            self._agy_image_cap_cache[key] = agy.acp_supports_images(settings, env=env)
+            self._agy_image_cap_cache[key] = agy.acp_supports_images(settings, env=env, policy=policy)
         return self._agy_image_cap_cache[key]
 
     def check_image_capability(self, agent, images):
@@ -574,6 +576,10 @@ class Worker:
             return MANUAL
         if agent not in c.agents or not c.agents[agent].get("enabled", True):
             return "Agent 未启用"
+        try:
+            resolve_permission_policy(agent, c.agents[agent], c.permissions)
+        except ValueError as error:
+            return str(error)
         if checked(page, "禁用记忆"):
             try:
                 extra = disable_memory_args_for(agent, c.agents[agent])
@@ -1165,6 +1171,9 @@ class Worker:
                            resume_session_id=previous_session)
                 if supplements:
                     run["supplements"] = list(supplements)
+            run["permission_policy"] = resolve_permission_policy(
+                run["agent"], run["agent_settings"], self.config.permissions
+            )
             if trigger and not automatic:
                 run["context"] = ("\n\n".join(f"{r['agent']}：{readable_answer(r.get('answer', ''))}" for r in history)[-48000:]
                            + "\n\n可见评论：\n" + "\n".join(text_of(c.get("rich_text", [])) for c in comments)[-24000:])

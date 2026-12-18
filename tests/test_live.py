@@ -70,9 +70,9 @@ class LiveTests(unittest.IsolatedAsyncioTestCase):
     async def sent(self):
         return await asyncio.wait_for(self.process.stdin.messages.get(), 2)
 
-    async def start(self, agent, *, images=()):
-        live = LiveTurn(agent, self.process, self.events)
-        task = asyncio.create_task(live.run("initial prompt", "/project", None, {}, images=images))
+    async def start(self, agent, *, images=(), settings=None, policy=None):
+        live = LiveTurn(agent, self.process, self.events, policy=policy)
+        task = asyncio.create_task(live.run("initial prompt", "/project", None, settings or {}, images=images, policy=policy))
         self.addAsyncCleanup(self.finish, task)
         return live, task
 
@@ -327,3 +327,207 @@ class LiveTests(unittest.IsolatedAsyncioTestCase):
             self.feed(id=init_req2["id"], result={"protocolVersion": 1, "agentCapabilities": {"promptCapabilities": {"image": False}}})
             with self.assertRaisesRegex(ImageError, "未声明图片输入能力"):
                 await asyncio.wait_for(task2, 2)
+
+    async def test_agy_acp_full_access_auto_approves_tools_but_declines_elicitation_and_unknown(self):
+        _, task = await self.start("agy", settings={"permissions": {"profile": "full_access"}})
+        init_req = await self.sent()
+        self.feed(id=init_req["id"], result={"protocolVersion": 1})
+        sess_req = await self.sent()
+        self.feed(id=sess_req["id"], result={
+            "sessionId": "agy-perm-open",
+            "modes": {"availableModes": [{"id": "default"}, {"id": "auto"}]},
+        })
+        # full_access does not call session/set_mode(auto).
+        prompt_req = await self.sent()
+        self.assertEqual(prompt_req["method"], "session/prompt")
+
+        # Tool permission request prefers allow_once over allow_always.
+        self.feed(jsonrpc="2.0", id="perm-1", method="session/request_permission", params={
+            "sessionId": "agy-perm-open",
+            "options": [
+                {"optionId": "opt-always", "name": "Always allow", "kind": "allow_always"},
+                {"optionId": "opt-once", "name": "Allow once", "kind": "allow_once"},
+                {"optionId": "opt-reject", "name": "Reject", "kind": "reject_once"},
+            ],
+        })
+        resp1 = await self.sent()
+        self.assertEqual(resp1, {
+            "jsonrpc": "2.0",
+            "id": "perm-1",
+            "result": {"outcome": {"outcome": "selected", "optionId": "opt-once"}},
+        })
+
+        # Falls back to allow_always when allow_once is absent.
+        self.feed(jsonrpc="2.0", id="perm-2", method="session/request_permission", params={
+            "sessionId": "agy-perm-open",
+            "options": [
+                {"optionId": "opt-always", "name": "Always allow", "kind": "allow_always"},
+                {"optionId": "opt-reject", "name": "Reject", "kind": "reject_once"},
+            ],
+        })
+        resp2 = await self.sent()
+        self.assertEqual(resp2, {
+            "jsonrpc": "2.0",
+            "id": "perm-2",
+            "result": {"outcome": {"outcome": "selected", "optionId": "opt-always"}},
+        })
+
+        # Interactive elicitation stays declined even under full_access.
+        self.feed(jsonrpc="2.0", id="elicit-1", method="elicitation/create", params={"message": "enter secret"})
+        resp_elicit = await self.sent()
+        self.assertEqual(resp_elicit, {"jsonrpc": "2.0", "id": "elicit-1", "result": {"action": "decline"}})
+
+        # Unrecognized server requests return -32601 and log audit entry.
+        self.feed(jsonrpc="2.0", id="unk-1", method="custom/unknownApproval", params={})
+        resp_unk = await self.sent()
+        self.assertEqual(resp_unk["error"]["code"], -32601)
+
+        self.feed(method="session/update", params={"sessionId": "agy-perm-open", "update": {
+            "sessionUpdate": "agent_message_chunk", "content": {"text": "All done"}}})
+        self.feed(id=prompt_req["id"], result={"stopReason": "end_turn"})
+        await asyncio.wait_for(task, 2)
+
+        decisions = [
+            json.loads(line)["notion_permission"]
+            for line in self.events.getvalue().splitlines()
+            if "notion_permission" in line
+        ]
+        self.assertEqual(
+            [(d["category"], d["decision"]) for d in decisions],
+            [
+                ("tool_approval", "allow"),
+                ("tool_approval", "allow"),
+                ("elicitation", "decline"),
+                ("unknown", "unsupported"),
+            ],
+        )
+        with tempfile.TemporaryDirectory() as directory:
+            events_path = Path(directory) / "events.jsonl"
+            events_path.write_text(self.events.getvalue())
+            parsed = parse_events(events_path, "agy")
+        self.assertTrue(parsed["protocol_success"])
+        self.assertFalse(parsed["permission_denied"])
+        self.assertEqual(parsed["answer"], "All done")
+
+    async def test_agy_acp_denies_by_default_and_fails_closed_without_allow_option(self):
+        # 1) Default (omitted profile -> workspace_write) sets mode=auto and cancels permission requests.
+        _, task = await self.start("agy", settings={})
+        init_req = await self.sent()
+        self.feed(id=init_req["id"], result={"protocolVersion": 1})
+        sess_req = await self.sent()
+        self.feed(id=sess_req["id"], result={
+            "sessionId": "agy-perm-default",
+            "modes": {"availableModes": [{"id": "default"}, {"id": "auto"}]},
+        })
+        mode_req = await self.sent()
+        self.assertEqual(mode_req["method"], "session/set_mode")
+        self.assertEqual(mode_req["params"], {"sessionId": "agy-perm-default", "modeId": "auto"})
+        self.feed(id=mode_req["id"], result={})
+        prompt_req = await self.sent()
+        self.assertEqual(prompt_req["method"], "session/prompt")
+
+        self.feed(jsonrpc="2.0", id="perm-strict", method="session/request_permission", params={
+            "sessionId": "agy-perm-default",
+            "options": [
+                {"optionId": "opt-once", "name": "Allow once", "kind": "allow_once"},
+                {"optionId": "opt-reject", "name": "Reject", "kind": "reject_once"},
+            ],
+        })
+        resp = await self.sent()
+        self.assertEqual(resp, {
+            "jsonrpc": "2.0",
+            "id": "perm-strict",
+            "result": {"outcome": {"outcome": "cancelled"}},
+        })
+        self.feed(method="session/update", params={"sessionId": "agy-perm-default", "update": {
+            "sessionUpdate": "agent_message_chunk", "content": {"text": "Denied"}}})
+        self.feed(id=prompt_req["id"], result={"stopReason": "end_turn"})
+        await asyncio.wait_for(task, 2)
+
+        with tempfile.TemporaryDirectory() as directory:
+            events_path = Path(directory) / "events.jsonl"
+            events_path.write_text(self.events.getvalue())
+            parsed = parse_events(events_path, "agy")
+        self.assertFalse(parsed["protocol_success"])
+        self.assertTrue(parsed["permission_denied"])
+
+        # 2) full_access + auto_approve fails closed when request offers no allow option.
+        self.process = SimpleNamespace(stdin=Pipe(), stdout=asyncio.StreamReader(), returncode=None)
+        self.events = io.StringIO()
+        _, task2 = await self.start("agy", settings={"permissions": {"profile": "full_access"}})
+        init_req2 = await self.sent()
+        self.feed(id=init_req2["id"], result={"protocolVersion": 1})
+        sess_req2 = await self.sent()
+        self.feed(id=sess_req2["id"], result={"sessionId": "agy-no-allow"})
+        prompt_req2 = await self.sent()
+        self.feed(jsonrpc="2.0", id="perm-none", method="session/request_permission", params={
+            "sessionId": "agy-no-allow",
+            "options": [{"optionId": "opt-reject", "name": "Reject", "kind": "reject_once"}],
+        })
+        resp2 = await self.sent()
+        self.assertEqual(resp2, {
+            "jsonrpc": "2.0",
+            "id": "perm-none",
+            "result": {"outcome": {"outcome": "cancelled"}},
+        })
+        self.feed(method="session/update", params={"sessionId": "agy-no-allow", "update": {
+            "sessionUpdate": "agent_message_chunk", "content": {"text": "Blocked"}}})
+        self.feed(id=prompt_req2["id"], result={"stopReason": "end_turn"})
+        await asyncio.wait_for(task2, 2)
+
+        with tempfile.TemporaryDirectory() as directory:
+            events_path = Path(directory) / "events.jsonl"
+            events_path.write_text(self.events.getvalue())
+            parsed2 = parse_events(events_path, "agy")
+        self.assertFalse(parsed2["protocol_success"])
+        self.assertTrue(parsed2["permission_denied"])
+
+    async def test_codex_server_requests_decline_all_unattended_approvals_and_log_categories(self):
+        _, task = await self.start("Codex", settings={"permissions": {"profile": "full_access"}})
+        self.feed(id=(await self.sent())["id"], result={})
+        self.assertEqual((await self.sent())["method"], "initialized")
+        thread_req = await self.sent()
+        self.assertEqual(thread_req["params"]["approvalPolicy"], "never")
+        self.feed(id=thread_req["id"], result={"thread": {"id": "t-1"}})
+        turn_req = await self.sent()
+        self.feed(id=turn_req["id"], result={"turn": {"id": "turn-1"}})
+
+        # Codex unattended runs use approvalPolicy="never" and decline any stray server requests.
+        self.feed(id="cmd-1", method="item/commandExecution/requestApproval", params={})
+        self.assertEqual(await self.sent(), {"id": "cmd-1", "result": {"decision": "decline"}})
+        self.feed(id="file-1", method="item/fileChange/requestApproval", params={})
+        self.assertEqual(await self.sent(), {"id": "file-1", "result": {"decision": "decline"}})
+        self.feed(id="dyn-1", method="item/permissions/requestApproval", params={"permissions": {"network": {"enabled": True}}})
+        self.assertEqual(await self.sent(), {"id": "dyn-1", "result": {"permissions": {}, "scope": "turn"}})
+        self.feed(id="ask-1", method="item/tool/requestUserInput", params={})
+        self.assertEqual(await self.sent(), {"id": "ask-1", "result": {"answers": {}}})
+        self.feed(id="elicit-1", method="mcpServer/elicitation/request", params={})
+        self.assertEqual(await self.sent(), {"id": "elicit-1", "result": {"action": "decline"}})
+
+        self.feed(method="item/completed", params={
+            "threadId": "t-1", "turnId": "turn-1", "item": {"type": "agentMessage", "text": "Done"},
+        })
+        self.feed(method="turn/completed", params={"threadId": "t-1", "turn": {"id": "turn-1", "status": "completed"}})
+        await asyncio.wait_for(task, 2)
+
+        decisions = [
+            json.loads(line)["notion_permission"]
+            for line in self.events.getvalue().splitlines()
+            if "notion_permission" in line
+        ]
+        self.assertEqual(
+            [(d["category"], d["decision"]) for d in decisions],
+            [
+                ("tool_approval", "deny"),
+                ("tool_approval", "deny"),
+                ("dynamic_permissions", "decline"),
+                ("user_input", "decline"),
+                ("elicitation", "decline"),
+            ],
+        )
+        with tempfile.TemporaryDirectory() as directory:
+            events_path = Path(directory) / "events.jsonl"
+            events_path.write_text(self.events.getvalue())
+            parsed = parse_events(events_path, "Codex")
+        self.assertTrue(parsed["protocol_success"])
+        self.assertEqual(parsed["answer"], "Done")

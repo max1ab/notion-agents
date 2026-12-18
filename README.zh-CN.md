@@ -137,7 +137,7 @@ provider = "worktree"
 - 按评论 ID 和 Agent 持久去重。若服务中断或协议未确认接收，保留不确定状态、不自动重投；先检查原轮结果，再决定是否新发评论。明确没进原轮的补充才能按原会话续聊。已进入原轮的补充不会作为后续评论指令再次送入。
 - 接单前记录已有开放评论的 ID，用来区分同一分钟的旧评论和新补充。如果拉取基线失败，则退回保守的时间比较，可能漏过开工同一分钟的补充。若 Agent 在创建会话前启动失败，只尝试续接同卡、同 Agent、同项目目录下可确认的原会话；找不到时会回执说明，不会反复重试。
 - 本机验证版本：Codex CLI `0.169.0`（App Server `turn/steer` 绑定线程与轮次）、Claude Code `2.1.308`（Agent SDK 兼容的 CLI 双向 `stream-json`，用结果中的消息 UUID 区分原轮与下一轮；首条结果后最多再等 30 秒确认，仍受全局超时限制）、agy `1.5.23`（`agy acp`）。可对任一 Agent 配置 `live_steer = false` 回退旧 CLI；`once` 不开实时扫描。Codex App Server 支持配置参数 `--sandbox`、`--model`、`-c`、功能开关及 `--strict-config`；其他旧 `exec` 专属参数需先迁移。
-- agy 接单取决于本机 Agent 配置及 CLI 是否可执行。ACP 保留沙箱和会话权限配置，请求人机交互的权限默认拒绝。请在服务账号与实际项目路径下核对模型、代理及自定义权限规则。
+- agy 接单取决于本机 Agent 配置及 CLI 是否可执行。权限统一由 `[permissions]` / `[agents.agy.permissions]` 声明：未配置 `profile` 时默认 `workspace_write`（保留沙箱与工作区内限制，拒绝协议审批请求）；如需放开 agy 权限，在 `[agents.agy.permissions]` 显式配置 `profile = "full_access"`。请在服务账号与实际项目路径下核对模型、代理及自定义权限规则。
 
 最终回答须包含完整结果和最后一行验收 JSON（提示词由服务生成）。进程退出码 0、CLI 协议成功、明确声明满足验收条件，才进入「待我验收」；否则「需处理」。Claude Code 和 agy 报告的工具权限拒绝也会阻止交付成功。AI 的声明是交付依据，成果质量和验收仍由用户判断。
 
@@ -153,15 +153,33 @@ enabled = true
 [agents.agy.proxy_env]
 HTTPS_PROXY = "socks5://127.0.0.1:7890"
 
-# 可选。以下规则只应用于调度器启动的 agy 会话。
+# 可选。以下配置只应用于调度器启动的 agy 会话；未配置 profile 时默认 workspace_write。
+# 方式 1：如需完全放开 agy 权限，设为 profile = "full_access"（不要同时配置 ask/deny）：
 # [agents.agy.permissions]
+# profile = "full_access"
+#
+# 方式 2：保持受限沙箱并配置细粒度规则：
+# [agents.agy.permissions]
+# profile = "workspace_write"
 # deny = ["command(git push)"]
 # ask = ["command(npm publish)"]
 ```
 
 `proxy_env` 支持 `HTTP_PROXY`、`HTTPS_PROXY`、`ALL_PROXY`、`NO_PROXY` 及其小写写法。调度器启动绝对路径指定的 CLI，配置值只传给 agy 子进程。使用代理时填该机器实际可访问的地址。
 
-调度器在 ACP 中请求 `auto` 模式，并开启 `--sandbox`、在会话设置里关闭工作区外访问；`once` 或关闭实时功能时沿用 `--mode auto --sandbox` 的旧 CLI。可在 `permissions` 填写 `allow`、`ask` 和 `deny` 字符串数组。已检测到的权限拒绝会使该轮交付判为「需处理」，即使 CLI 退出码为 0。附属 Agent 会在评论说明失败。参考 [Antigravity ACP](https://antigravity.google/docs/ide/extensions/acp/)、[CLI 非交互模式](https://antigravity.google/docs/cli/headless/) 和 [权限规则](https://antigravity.google/docs/permissions/)。
+权限策略统一通过 `[permissions]`（全局默认）与 `[agents.<name>.permissions]`（单 Agent 覆写）声明，在每次任务接单时解析一次并写入运行快照（正在执行的轮次始终沿用该快照；后续评论续聊按最新配置重新解析并记录到新一轮快照）：
+
+- **能力边界**：各 CLI 语义不同，调度器只接受该 CLI 能可靠表达的档位，不支持的组合会在加载配置与 `doctor` 时直接报错：
+  - **Codex**：支持 `read_only`、`workspace_write`、`full_access`、`custom`；统一档位下 `exec`（单次）与 `app-server`（live）均显式传入沙箱参数与 `-c approval_policy="never"`；未配置或 `custom` 模式原样沿用 `args`，快照标记 `tool_approval = "unmanaged"`（不将用户自定义 `args` 误报为已拒绝审批）。
+  - **Claude Code**：支持 `full_access`、`custom`（不将 `dontAsk`/`plan` 伪装为等价的工作区或只读沙箱）；未配置时兼容旧 `args`。
+  - **agy**：支持 `workspace_write`（默认）与 `full_access`。`workspace_write` 使用 `--sandbox`、`auto` 模式及工作区内设置，可搭配 `allow` / `ask` / `deny` 细粒度规则数组；`full_access` 使用 `--dangerously-skip-permissions`、关闭终端沙箱、允许工作区外访问、设置 `toolPermission = "always-proceed"` 且不切回 `auto` 模式。由于尚未经真实端到端轮次验证 `--dangerously-skip-permissions` 与 `ask`/`deny` 的优先级，当前明确禁止在 `full_access` 下同时配置 `ask`/`deny` 规则，避免误以为拒绝规则有保障。
+- **审批与沙箱约束（跨运行路径一致）**：`tool_approval` 与 `profile` 独立建模，并按各 Agent 在 live 协议路径与单次 CLI 路径上能可靠兑现的范围严格校验，不可靠或跨路径不一致的组合会在启动前报错：
+  - `Codex`：统一档位下仅支持 `tool_approval = "deny"`（`exec` 与 `app-server` 均显式注入 `-c approval_policy="never"`，live 路径同时传 `approvalPolicy="never"` 并拒绝未授权回调）；`custom`/`legacy_args` 下标记为 `unmanaged`（由自定义 `args` 决定，且不允许同时声明 `tool_approval`）。
+  - `Claude Code`：`not_applicable`（无协议审批回调，不支持配置 `tool_approval`）。
+  - `agy`：`workspace_write` 仅支持 `tool_approval = "deny"`（ACP 与单次路径均拒绝审批）；`full_access` 仅支持 `tool_approval = "auto_approve"`（传入 `--dangerously-skip-permissions` 与 `always-proceed`，无法可靠保证拒绝审批，配置 `tool_approval = "deny"` 会直接报错）。
+  - 用户输入（`requestUserInput`）、MCP `elicitation`、动态权限扩展（`item/permissions/requestApproval`）及未识别请求在无人值守模式下始终拒绝，并在 `events.jsonl` 记录 `notion_permission` 审计事件。
+- **旧参数兼容与冲突检查**：Codex 与 Claude Code 在未配置 `profile` 时原样保留旧 `args`；若同时配置了统一 `profile` 和冲突或扩展工作区边界的参数（如 Codex 的 `--sandbox`/`-s`/`-s<值>`/`--ask-for-approval`/`-a`/`-a<值>`/`-p`/`--profile`/`-c sandbox_mode=...`/`--add-dir`/`--cd`/`-C`/`-C<值>`/`--worktree` 等，Claude Code 的 `--permission-mode`/`--dangerously-skip-permissions`/`--restricted`/`--add-dir`/`--worktree`/`-w` 等），启动与 `doctor` 会明确报错；如需继续使用自定义目录或参数，可显式设置 `profile = "custom"`。
+- **诊断提示**：`python3 -m notion_agent doctor` 展示每个 Agent 的配置意图、来源与调度器生成的权限参数；实际权限仍受各 CLI 版本、账号策略及本机外部配置影响。已检测到的权限拒绝会使该轮交付判为「需处理」，即使 CLI 退出码为 0。参考 [Antigravity ACP](https://antigravity.google/docs/ide/extensions/acp/)、[CLI 非交互模式](https://antigravity.google/docs/cli/headless/) 和 [权限规则](https://antigravity.google/docs/permissions/)。
 
 1. 在部署目录运行 `python3 -m notion_agent doctor`，核对本机 agy 配置和 Notion 看板。
 2. 确认任务看板「执行人」和可选执行记录表的 `Agent` 字段包含 `agy`。

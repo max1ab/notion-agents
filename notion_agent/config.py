@@ -7,8 +7,10 @@ import shutil
 import socket
 import stat
 import tomllib
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
+
+from .permissions import resolve_permission_policy, validate_global_permissions
 
 
 AGENT_NAMES = ("Codex", "Claude Code", "agy")
@@ -19,16 +21,14 @@ PROXY_VARIABLES |= {key.lower() for key in PROXY_VARIABLES}
 def validate_agy(agent):
     if "enabled" in agent and not isinstance(agent["enabled"], bool):
         raise ValueError("agy enabled 必须为布尔值")
+    if "dangerously_skip_permissions" in agent:
+        raise ValueError(
+            'agy 不支持 dangerously_skip_permissions 字段；请改在 [agents.agy.permissions] 中设置 profile = "full_access" 或 "workspace_write"'
+        )
     if "args" in agent:
-        raise ValueError("agy 不支持自定义 args，请使用 permissions 配置权限规则")
+        raise ValueError("agy 不支持自定义 args，请使用 [agents.agy.permissions] 配置权限")
     if "disable_memory_args" in agent:
         raise ValueError("agy 不支持自定义 disable_memory_args；未配置时默认无记忆并直接运行")
-    permissions = agent.get("permissions", {})
-    if not isinstance(permissions, dict) or not all(
-            kind in {"allow", "ask", "deny"} and isinstance(rules, list)
-            and all(isinstance(rule, str) and rule.strip() for rule in rules)
-            for kind, rules in permissions.items()):
-        raise ValueError("agy permissions 只接受 allow、ask、deny 字符串数组")
     proxies = agent.get("proxy_env", {})
     if not isinstance(proxies, dict) or not all(
             key in PROXY_VARIABLES and isinstance(value, str) and "\0" not in value
@@ -80,6 +80,7 @@ class Config:
     execution_data_source_id: str | None = None
     parent_property: str | None = None
     image_cache_days: int = 30
+    permissions: dict = field(default_factory=dict)
 
     def token(self):
         value = os.environ.get(self.token_env, "")
@@ -106,6 +107,7 @@ def load(path: Path) -> Config:
     machine = data.get("machine_id") or socket.gethostname()
     if not machine.strip():
         raise ValueError("machine_id 不能为空")
+    global_permissions = validate_global_permissions(data.get("permissions"))
     agents = data.get("agents", {})
     for name, agent in agents.items():
         if name not in AGENT_NAMES:
@@ -141,6 +143,7 @@ def load(path: Path) -> Config:
                         f"{name} disable_memory_args 必须为非空字符串数组；"
                         "若该 Agent 本机未安装记忆插件请删除该字段"
                     )
+        resolve_permission_policy(name, agent, global_permissions)
     projects = data.get("projects", {})
     for project in projects.values():
         project["path"] = str(local(project["path"]))
@@ -160,7 +163,8 @@ def load(path: Path) -> Config:
                   agent_guide_page_id=data.get("agent_guide_page_id") or None,
                   execution_data_source_id=data.get("execution_data_source_id") or None,
                   parent_property=data.get("parent_property") or None,
-                  image_cache_days=image_cache_days)
+                  image_cache_days=image_cache_days,
+                  permissions=global_permissions)
 
 
 def save(data: dict, path: Path):

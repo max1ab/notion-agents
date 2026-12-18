@@ -197,14 +197,32 @@ enabled = true
 # [agents.agy.proxy_env]
 # HTTPS_PROXY = "socks5://127.0.0.1:7890"
 
+# Option 1: Open agy permissions (do not combine with ask/deny rules):
 # [agents.agy.permissions]
+# profile = "full_access"
+#
+# Option 2: Keep sandboxed workspace_write (default) with fine-grained rules:
+# [agents.agy.permissions]
+# profile = "workspace_write"
 # deny = ["command(git push)"]
 # ask = ["command(npm publish)"]
 ```
 
 `proxy_env` accepts `HTTP_PROXY`, `HTTPS_PROXY`, `ALL_PROXY`, `NO_PROXY`, and their lowercase forms. These settings apply only to the agy subprocess. Set `acp_model` under `[agents.agy]` to select an authorized model.
 
-The worker requests ACP `auto` mode with sandboxing and workspace-only access. It denies interactive permission requests by default. The one-shot CLI uses `--mode auto --sandbox`. Configure `allow`, `ask`, and `deny` arrays under `permissions` as needed. See the [ACP guide](https://antigravity.google/docs/ide/extensions/acp/), [headless CLI guide](https://antigravity.google/docs/cli/headless/), and [permission rules](https://antigravity.google/docs/permissions/).
+Permission intent is configured via optional global `[permissions]` and per-agent `[agents.<name>.permissions]` tables, resolved once at claim time, and stored in each run snapshot (active runs keep their snapshot; subsequent follow-up turns resolve from the current config into the new run snapshot):
+
+- **Per-agent capability boundaries** (unsupported combinations fail fast during config load and `doctor`):
+  - **Codex**: `read_only`, `workspace_write`, `full_access`, or `custom`. Unified profiles explicitly pass both sandbox mode and `-c approval_policy="never"` on both `exec` (one-shot) and `app-server` (live). Omitted (`legacy_args`) and `custom` preserve user `args` and report `tool_approval = "unmanaged"` rather than falsely claiming `deny`.
+  - **Claude Code**: `full_access` or `custom` (omitted preserves legacy `args`; `dontAsk`/`plan` are not aliased as sandboxed profiles).
+  - **agy**: `workspace_write` (default) or `full_access`. `workspace_write` uses `--sandbox`, `auto` mode, and workspace-only settings, and supports `allow`/`ask`/`deny` rule lists. `full_access` uses `--dangerously-skip-permissions`, disables the terminal sandbox, enables non-workspace access, sets `toolPermission = "always-proceed"`, and skips switching to `auto` mode. Combining `full_access` with `ask`/`deny` rules is rejected until rule precedence under `--dangerously-skip-permissions` is verified end-to-end.
+- **Consistent sandbox & approval boundaries across execution paths**: `tool_approval` is modeled separately from `profile` and validated so unsupported or path-inconsistent combinations fail fast before launch:
+  - **Codex**: unified profiles support only `tool_approval = "deny"` (`exec` and `app-server` both enforce `-c approval_policy="never"`, and live callbacks decline stray requests); `legacy_args`/`custom` report `unmanaged` and reject explicit `tool_approval`.
+  - **Claude Code**: `not_applicable` (no protocol approval callbacks).
+  - **agy**: `workspace_write` allows only `tool_approval = "deny"`; `full_access` allows only `tool_approval = "auto_approve"` (because `--dangerously-skip-permissions` and `always-proceed` auto-approve inside the CLI, so `tool_approval = "deny"` cannot be reliably enforced and is rejected).
+  - Interactive user input (`requestUserInput`), MCP `elicitation`, dynamic permission grants (`item/permissions/requestApproval`), and unrecognized requests are always declined/rejected and logged as `notion_permission` audit entries in `events.jsonl`.
+- **Legacy `args` compatibility**: existing Codex and Claude Code `args` remain unchanged unless a unified `profile` is configured, in which case conflicting or boundary-expanding flags (including short attached forms like `-sdanger-full-access`, `-a`, `-p`, `-c sandbox_mode=...`, `--add-dir`, `--cd`/`-C`, and `--worktree`/`-w`) raise a clear error; use `profile = "custom"` to keep custom `args` or extra directories.
+- **Diagnostics**: `doctor` prints each agent's configured intent, source, and generated permission arguments; effective runtime permissions still depend on local CLI versions and external CLI configuration. See the [ACP guide](https://antigravity.google/docs/ide/extensions/acp/), [headless CLI guide](https://antigravity.google/docs/cli/headless/), and [permission rules](https://antigravity.google/docs/permissions/).
 
 Run `doctor`, add `agy` to the board's assignee options and the optional execution log's `Agent` options, then use a test card to check both initial dispatch and an `@agy` follow-up.
 

@@ -4,29 +4,30 @@ import json
 import subprocess
 
 from .errors import has_progress_output
+from .permissions import (
+    agy_acp_flag,
+    agy_cli_settings,
+    agy_oneshot_mode_args,
+    resolve_permission_policy,
+)
 
 
-def cli_settings_json(settings):
-    cli_settings = {
-        "enableTerminalSandbox": True,
-        "allowNonWorkspaceAccess": False,
-        # agy falls back to default mode for accounts that cannot use auto.
-        "toolPermission": "proceed-in-sandbox",
-    }
-    if "permissions" in settings:
-        cli_settings["permissions"] = settings["permissions"]
-    return json.dumps(cli_settings, ensure_ascii=False)
+def cli_settings_json(settings, *, policy=None):
+    effective = policy or resolve_permission_policy("agy", settings)
+    return json.dumps(agy_cli_settings(effective), ensure_ascii=False)
 
 
-def acp_command(settings):
-    return [settings["command"], "--settings", cli_settings_json(settings), "acp", "--sandbox"]
+def acp_command(settings, *, policy=None):
+    effective = policy or resolve_permission_policy("agy", settings)
+    return [settings["command"], "--settings", cli_settings_json(settings, policy=effective),
+            "acp", agy_acp_flag(effective)]
 
 
-def acp_supports_images(settings, env=None, *, timeout=10):
+def acp_supports_images(settings, env=None, *, timeout=10, policy=None):
     """Probe local agy ACP initialize capabilities without starting a session."""
     try:
         proc = subprocess.Popen(
-            acp_command(settings),
+            acp_command(settings, policy=policy),
             stdin=subprocess.PIPE,
             stdout=subprocess.PIPE,
             stderr=subprocess.DEVNULL,
@@ -71,10 +72,11 @@ def acp_supports_images(settings, env=None, *, timeout=10):
     return False, "本机 agy ACP 未返回初始化能力声明"
 
 
-def command(settings, session_id):
+def command(settings, session_id, *, policy=None):
+    effective = policy or resolve_permission_policy("agy", settings)
     resume = ["--conversation", session_id] if session_id else []
-    return [settings["command"], "--mode", "auto", "--sandbox",
-            "--settings", cli_settings_json(settings),
+    return [settings["command"], *agy_oneshot_mode_args(effective),
+            "--settings", cli_settings_json(settings, policy=effective),
             "--input-format", "stream-json", "--output-format", "stream-json", *resume]
 
 

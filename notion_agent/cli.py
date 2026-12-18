@@ -15,6 +15,7 @@ from .config import initial, load, save
 from .delivery import notice_alerts
 from .explain import parse_share_url, run_explain
 from .notion import Notion
+from .permissions import describe_policy, resolve_permission_policy
 from .runners import process_alive
 from .store import Store, machine_lock
 from .worker import Worker
@@ -163,12 +164,15 @@ def run(args):
         for name, settings in config.agents.items():
             available = os.access(settings["command"], os.X_OK)
             print(f"{name}：{'CLI 可用' if available else 'CLI 不存在'} ({settings['command']})")
+            policy = resolve_permission_policy(name, settings, config.permissions)
+            print(f"{name} 权限策略：{describe_policy(name, settings, policy)}")
             memory_args = settings.get("disable_memory_args")
             if memory_args:
                 print(f"{name} 禁用记忆参数：{json.dumps(memory_args, ensure_ascii=False)}")
             else:
                 print(f"{name} 禁用记忆参数：未配置（默认无记忆，勾选「禁用记忆」时不附带额外参数）")
             failed |= not available
+        print("权限说明：以上展示配置意图与调度器生成的参数，实际权限仍受各 CLI 版本及本机外部配置影响")
         try:
             notion = Notion(config.token(), config.data_source_id, config.parent_property)
             notion.check_schema()

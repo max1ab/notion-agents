@@ -16,6 +16,19 @@ token_env = "NOTION_TOKEN"
 env_file = ".env"
 comments = true
 
+# 可选：全局默认权限意图（由单 Agent 的 [agents.<name>.permissions] 覆写）。
+# profile 可选值受各 Agent 实际能力边界限制：
+# - Codex: read_only | workspace_write | full_access | custom
+# - Claude Code: full_access | custom（不伪装为工作区/只读沙箱）
+# - agy: workspace_write | full_access（未配置时默认 workspace_write）
+# tool_approval（deny | auto_approve）按各 Agent 及执行路径的能力边界校验：
+# - Codex: 仅允许 deny（app-server 固定 approvalPolicy="never"，exec 无交互审批回调）
+# - Claude Code: 不适用（无协议审批回调）
+# - agy: workspace_write 仅允许 deny；full_access 仅允许 auto_approve（CLI 传入 --dangerously-skip-permissions）
+# 用户输入、MCP elicitation 与动态权限扩展始终拒绝。
+# [permissions]
+# profile = "workspace_write"
+
 [agents.Codex]
 command = "/opt/homebrew/bin/codex"
 args = ["--sandbox", "workspace-write"]
@@ -25,11 +38,18 @@ args = ["--sandbox", "workspace-write"]
 # 如本机还存在独立注册的记忆 MCP（可用 `codex --disable plugins mcp list` 核对），
 # 在同一列表中显式追加，例如："-c", "mcp_servers.hindsight.enabled=false"。
 disable_memory_args = ["--disable", "plugins", "--disable", "hooks", "--disable", "memories"]
+# 若改用统一权限档位，请移除 args 中的 --sandbox 等权限参数后再配置：
+# [agents.Codex.permissions]
+# profile = "workspace_write"
 
 [agents."Claude Code"]
 command = "/opt/homebrew/bin/claude"
 args = ["--permission-mode", "dontAsk"]
 disable_memory_args = ["--safe-mode"]
+# 如需在启用全局 [permissions] 时仍保留上方 args，可显式设 profile = "custom"；
+# 若需完全放开权限，请移除 args 中的 --permission-mode 并设为 profile = "full_access"。
+# [agents."Claude Code".permissions]
+# profile = "custom"
 
 # 在已安装 agy 的机器上按需启用，填写本机 CLI 的绝对路径。
 # [agents.agy]
@@ -40,6 +60,11 @@ disable_memory_args = ["--safe-mode"]
 # [agents.agy.proxy_env]
 # HTTPS_PROXY = "socks5://127.0.0.1:7890"
 # [agents.agy.permissions]
+# 方式 1：放开 agy 权限（自动推导 tool_approval=auto_approve；未验证 full_access 与 ask/deny 优先级前不允许同时配 ask/deny）
+# profile = "full_access"
+#
+# 方式 2：保持受限沙箱（默认 workspace_write，tool_approval=deny）并叠加细粒度规则
+# profile = "workspace_write"
 # deny = ["command(git push)"]
 
 [projects.research]

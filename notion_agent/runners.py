@@ -13,6 +13,12 @@ from . import agy
 from .errors import has_progress_output
 from .images import ImageError, image_capability_error
 from .live import LiveTurn
+from .permissions import (
+    claude_permission_args,
+    codex_app_server_permission_args,
+    codex_exec_permission_args,
+    resolve_permission_policy,
+)
 
 _BENIGN_STEER_ERROR_RE = re.compile(r"no active turn|expected (?:active )?turn|turn id mismatch", re.I)
 
@@ -103,12 +109,18 @@ def codex_app_server_args(args, *, source_label="agents.Codex.args"):
     return server_args
 
 
-def command(agent_name, settings, run_dir, session_id=None, *, disable_memory=False):
+def command(agent_name, settings, run_dir, session_id=None, *, disable_memory=False, policy=None):
+    effective_policy = policy or resolve_permission_policy(agent_name, settings)
     if agent_name == "agy":
         if disable_memory:
             disable_memory_args_for(agent_name, settings)
-        return agy.command(settings, session_id)
-    args = list(settings.get("args", []))
+        return agy.command(settings, session_id, policy=effective_policy)
+    perm_args = (
+        codex_exec_permission_args(effective_policy)
+        if agent_name == "Codex"
+        else claude_permission_args(effective_policy)
+    )
+    args = [*perm_args, *settings.get("args", [])]
     if disable_memory:
         args.extend(disable_memory_args_for(agent_name, settings))
     instructions = task_instructions(run_dir)
@@ -124,15 +136,19 @@ def command(agent_name, settings, run_dir, session_id=None, *, disable_memory=Fa
     return [settings["command"], "--print", *args, *resume, "--output-format", "stream-json", "--verbose"]
 
 
-def live_command(agent, settings, run_dir, resume, disable_memory):
+def live_command(agent, settings, run_dir, resume, disable_memory, *, policy=None):
+    effective_policy = policy or resolve_permission_policy(agent, settings)
     if agent == "Claude Code":
-        argv = command(agent, settings, run_dir, resume, disable_memory=disable_memory)
+        argv = command(agent, settings, run_dir, resume, disable_memory=disable_memory, policy=effective_policy)
         return [*argv, "--input-format", "stream-json", "--replay-user-messages"]
     if agent == "agy":
         if disable_memory:
             disable_memory_args_for(agent, settings)
-        return agy.acp_command(settings)
-    server_args = codex_app_server_args(list(settings.get("args", [])), source_label="agents.Codex.args")
+        return agy.acp_command(settings, policy=effective_policy)
+    server_args = [
+        *codex_app_server_permission_args(effective_policy),
+        *codex_app_server_args(list(settings.get("args", [])), source_label="agents.Codex.args"),
+    ]
     if disable_memory:
         extra = disable_memory_args_for(agent, settings)
         if extra:
@@ -392,13 +408,20 @@ async def execute(config, run, store, *, register_turn=None):
     if images and not register_turn:
         raise ImageError(image_capability_error(agent, settings, images) or f"{agent} 当前执行路径不支持图片输入")
     disable_memory = run.get("snapshot", {}).get("disable_memory", False)
+    policy = run.get("permission_policy")
+    if not policy:
+        policy = resolve_permission_policy(agent, settings, getattr(config, "permissions", None))
+        run["permission_policy"] = policy
     if register_turn and agent == "agy" and (instructions := task_instructions(run_dir)).strip():
         prompt = instructions + "\n\n--- 本次任务与评论 ---\n" + prompt
     if not register_turn and agent == "agy":
         prompt = agy.stdin(prompt, task_instructions(run_dir))
     resume = run.get("resume_session_id")
-    argv = (live_command(agent, settings, run_dir, resume, disable_memory) if register_turn else
-            command(agent, settings, run_dir, resume, disable_memory=disable_memory))
+    argv = (
+        live_command(agent, settings, run_dir, resume, disable_memory, policy=policy)
+        if register_turn
+        else command(agent, settings, run_dir, resume, disable_memory=disable_memory, policy=policy)
+    )
     if agent == "Codex":
         stale_last = run_dir / "last-message.txt"
         if stale_last.exists():
@@ -419,9 +442,9 @@ async def execute(config, run, store, *, register_turn=None):
             if not register_turn:
                 await proc.communicate(prompt.encode())
                 return
-            turn = LiveTurn(agent, proc, stdout)
+            turn = LiveTurn(agent, proc, stdout, policy=policy)
             register_turn(turn)
-            await turn.run(prompt, run["workspace"], resume, settings, images=images)
+            await turn.run(prompt, run["workspace"], resume, settings, images=images, policy=policy)
             proc.stdin.close()
             if agent == "Claude Code":
                 try:

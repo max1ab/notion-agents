@@ -8,6 +8,11 @@ import re
 import uuid
 
 from .images import ImageError, image_label
+from .permissions import (
+    agy_should_set_auto_mode,
+    codex_approval_policy,
+    resolve_permission_policy,
+)
 
 
 CLAUDE_RESULT_GRACE_SECONDS = 30
@@ -83,8 +88,20 @@ def _sanitize_for_log(message):
     return {**message, "message": {**inner, "content": clean_blocks}}
 
 
+def _select_acp_allow_option(params):
+    options = (params or {}).get("options")
+    if not isinstance(options, list):
+        return None
+    for preferred in ("allow_once", "allow_always"):
+        for option in options:
+            if (isinstance(option, dict) and option.get("kind") == preferred
+                    and isinstance(option.get("optionId"), str) and option["optionId"]):
+                return option["optionId"]
+    return None
+
+
 class LiveTurn:
-    def __init__(self, agent, process, events):
+    def __init__(self, agent, process, events, *, policy=None):
         self.agent = agent
         self.process = process
         self.events = events
@@ -99,6 +116,7 @@ class LiveTurn:
         self.answer = []
         self.denied = False
         self.primary_done = False
+        self.policy = policy or resolve_permission_policy(agent, {})
 
     def log(self, message):
         self.events.write(json.dumps(_sanitize_for_log(message), ensure_ascii=False) + "\n")
@@ -147,30 +165,107 @@ class LiveTurn:
                     raise ValueError(f"{method}: {detail}")
                 return message["result"]
 
+    def _log_permission_decision(self, method, *, category, decision, reason, option_id=None):
+        entry = {
+            "rpc_method": method,
+            "category": category,
+            "decision": decision,
+            "reason": reason,
+        }
+        if option_id:
+            entry["option_id"] = option_id
+        self.log({"notion_permission": entry})
+
     def server_request(self, message):
         if "id" not in message:
             return
         method = message["method"]
         response = {"id": message["id"]}
+        tool_approval = self.policy.get("tool_approval", "deny")
         if self.agent == "agy":
             response["jsonrpc"] = "2.0"
             if method == "session/request_permission":
-                self.denied = True
-                self.log({"event": "step_update", "step_update": {"step_type": "tool", "state": "ERROR",
-                          "error": {"type": "PERMISSION_DENIED"}}})
-                response["result"] = {"outcome": {"outcome": "cancelled"}}
+                if tool_approval == "auto_approve":
+                    option_id = _select_acp_allow_option(message.get("params"))
+                    if option_id:
+                        response["result"] = {"outcome": {"outcome": "selected", "optionId": option_id}}
+                        self._log_permission_decision(
+                            method,
+                            category="tool_approval",
+                            decision="allow",
+                            reason="policy tool_approval=auto_approve",
+                            option_id=option_id,
+                        )
+                    else:
+                        self.denied = True
+                        self._log_permission_decision(
+                            method,
+                            category="tool_approval",
+                            decision="deny",
+                            reason="no allow option offered in permission request",
+                        )
+                        self.log({"event": "step_update", "step_update": {"step_type": "tool", "state": "ERROR",
+                                  "error": {"type": "PERMISSION_DENIED"}}})
+                        response["result"] = {"outcome": {"outcome": "cancelled"}}
+                else:
+                    self.denied = True
+                    self._log_permission_decision(
+                        method,
+                        category="tool_approval",
+                        decision="deny",
+                        reason=f"policy tool_approval={tool_approval}",
+                    )
+                    self.log({"event": "step_update", "step_update": {"step_type": "tool", "state": "ERROR",
+                              "error": {"type": "PERMISSION_DENIED"}}})
+                    response["result"] = {"outcome": {"outcome": "cancelled"}}
             elif method == "elicitation/create":
                 response["result"] = {"action": "decline"}
+                self._log_permission_decision(
+                    method,
+                    category="elicitation",
+                    decision="decline",
+                    reason="unattended worker declines interactive elicitation",
+                )
         elif method in ("item/commandExecution/requestApproval", "item/fileChange/requestApproval"):
             response["result"] = {"decision": "decline"}
+            self._log_permission_decision(
+                method,
+                category="tool_approval",
+                decision="deny",
+                reason=f"Codex unattended policy tool_approval={tool_approval}",
+            )
         elif method == "item/permissions/requestApproval":
             response["result"] = {"permissions": {}, "scope": "turn"}
+            self._log_permission_decision(
+                method,
+                category="dynamic_permissions",
+                decision="decline",
+                reason="unattended worker declines dynamic permission profile requests",
+            )
         elif method == "item/tool/requestUserInput":
             response["result"] = {"answers": {}}
+            self._log_permission_decision(
+                method,
+                category="user_input",
+                decision="decline",
+                reason="unattended worker cannot answer interactive user input",
+            )
         elif method == "mcpServer/elicitation/request":
             response["result"] = {"action": "decline"}
+            self._log_permission_decision(
+                method,
+                category="elicitation",
+                decision="decline",
+                reason="unattended worker declines interactive elicitation",
+            )
         if "result" not in response:
             response["error"] = {"code": -32601, "message": "Not supported by the unattended worker"}
+            self._log_permission_decision(
+                method,
+                category="unknown",
+                decision="unsupported",
+                reason="unrecognized server request method",
+            )
         self.send(response)
 
     def user(self, text, message_id):
@@ -217,7 +312,8 @@ class LiveTurn:
             callback(status)
         self.handed_off.clear()
 
-    async def run(self, prompt, cwd, resume, settings, *, images=()):
+    async def run(self, prompt, cwd, resume, settings, *, images=(), policy=None):
+        self.policy = policy or resolve_permission_policy(self.agent, settings)
         try:
             if self.agent == "Codex":
                 await self.codex(prompt, cwd, resume, images=images)
@@ -231,7 +327,7 @@ class LiveTurn:
     async def codex(self, prompt, cwd, resume, *, images=()):
         await self.request("initialize", clientInfo={"name": "notion_agent_server", "version": "1"})
         self.rpc("initialized")
-        params = {"cwd": cwd, "approvalPolicy": "never"}
+        params = {"cwd": cwd, "approvalPolicy": codex_approval_policy(self.policy)}
         if resume:
             params.update(threadId=resume, excludeTurns=True)
         else:
@@ -334,7 +430,9 @@ class LiveTurn:
         if not self.session or (resume and self.session != resume):
             raise ValueError("agy 未确认指定会话")
         self.log({"event": "init", "conversation_id": self.session})
-        if any(mode["id"] == "auto" for mode in (info.get("modes") or {}).get("availableModes", [])):
+        if agy_should_set_auto_mode(self.policy) and any(
+            mode["id"] == "auto" for mode in (info.get("modes") or {}).get("availableModes", [])
+        ):
             await self.request("session/set_mode", sessionId=self.session, modeId="auto")
         if model := settings.get("acp_model"):
             await self.request("session/set_model", sessionId=self.session, modelId=model)
