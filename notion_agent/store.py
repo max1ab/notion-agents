@@ -45,6 +45,10 @@ def run_triggers(run):
     return [run["trigger"], *run.get("supplements", ())]
 
 
+def recorded_triggers(run):
+    return [*run_triggers(run), *run.get("consumed_triggers", ())]
+
+
 class Store:
     def __init__(self, directory: Path):
         directory.mkdir(parents=True, exist_ok=True, mode=0o700)
@@ -235,7 +239,7 @@ class Store:
 
     def put(self, run, stats=(), *, claim_notice=False, reply_notice=False, clear_card_retry=False):
         with self.db:
-            for trigger in run_triggers(run):
+            for trigger in recorded_triggers(run):
                 self.db.execute("INSERT OR IGNORE INTO comment_triggers VALUES (?,?,?,?)",
                                 (run["page_id"], trigger["id"], run["agent"], run["id"]))
                 self.db.execute("UPDATE comment_steers SET status='claimed' WHERE page_id=? AND comment_id=? AND agent=? AND status='followup'",

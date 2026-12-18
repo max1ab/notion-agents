@@ -387,6 +387,17 @@ class ExplainSelectionAndForkTests(unittest.TestCase):
         self.assertEqual(res.returncode, 1)
         self.assertIn("Codex CLI 不存在或不可执行", res.stderr)
 
+    def test_prepare_explain_follows_latest_delivered_assignee_after_handoff(self):
+        store = self.make_store()
+        store.put(make_run("r1", agent="Codex", primary=True, session_id="codex-1", workspace=str(self.project_dir)))
+        store.put(make_run("r2", agent="Claude Code", primary=False, session_id="claude-1", workspace=str(self.project_dir)))
+        launch_before = prepare_explain(self.config, f"https://www.notion.so/{PAGE_HEX}")
+        self.assertEqual((launch_before.agent, launch_before.session_id), ("Codex", "codex-1"))
+
+        store.put(make_run("r3", agent="Claude Code", primary=True, session_id="claude-1", workspace=str(self.project_dir)))
+        launch_after = prepare_explain(self.config, f"https://www.notion.so/{PAGE_HEX}")
+        self.assertEqual((launch_after.agent, launch_after.session_id), ("Claude Code", "claude-1"))
+
 
 if __name__ == "__main__":
     unittest.main()

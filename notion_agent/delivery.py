@@ -21,7 +21,7 @@ from .progress import (
     format_final_summary,
     parse_iso,
 )
-from .store import run_triggers, updates_issue_status
+from .store import recorded_triggers, updates_issue_status
 
 log = logging.getLogger(__name__)
 
@@ -277,7 +277,7 @@ class Delivery:
         if run.get("automatic"):
             return False
         wrote = False
-        for trigger in run_triggers(run):
+        for trigger in recorded_triggers(run):
             key = f"timeline-user:{run['page_id']}:{trigger['id']}"
             operation = self.store.metadata(key) or {}
             if operation.get("written") or operation.get("block_id"):

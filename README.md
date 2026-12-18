@@ -95,9 +95,11 @@ The worker moves the card to `执行中` (in progress) when it claims the task. 
 
 - **Ready for review** · `待我验收` means the CLI exited successfully, its protocol reported success, and the agent's final JSON says the acceptance criteria were met. Check the result yourself and move the card to `完成` (done).
 - **Needs attention** · `需处理` covers failed runs, unmet criteria, missing input, and detected permission denials from Claude Code or agy.
-- **Back to draft** · A to-do card that fails validation returns to `草稿`. Read `运行摘要` (run summary), fix the issue, and set it to `待办` again. The worker skips cards and project settings being edited, and retries temporary network failures.
+- **Back to draft** · A to-do card that fails validation (including a locked or missing prior session for the target agent, or a changed workspace binding) returns to `草稿`. Read `运行摘要` (run summary), fix the issue, and set it to `待办` again. The worker skips cards and project settings being edited, and retries temporary network failures.
 
-For manual work, select `None` or a human assignee. You can leave the assignee blank on a card without an inherited value. Explicit comment mentions still work. Older boards can use `执行 Agent` for the assignee.
+Moving a card to `待办` dispatches to the card's **current effective assignee** (including inherited values on sub-items), equivalent to mentioning that agent. No agent is permanently locked as the issue's sole owner: each agent holds its own independent local session on the card. First participation creates a session; moving the card back to `待办` (with the same assignee or after switching assignees) or mentioning the agent reuses that agent's existing session with a new run ID, the latest task body, prior deliveries, and visible comments (including unmentioned supplements), while preserving workspace binding, locked-session protection, terminal-state checks, and per-card serialization.
+
+For manual work, select `None` or a human assignee. You can leave the assignee blank on a card without an inherited value. `None` and human assignees are never auto-dispatched on `待办`, while explicit comment mentions still work. Comment `@` mentions only target the current turn and do not change the card's default assignee. Older boards can use `执行 Agent` for the assignee.
 
 ### Projects, instructions, and sub-items
 
@@ -148,13 +150,15 @@ Type a plain-text mention in a page-level comment or an open discussion on the c
 @agy Compare the updated behavior with the original requirements.
 ```
 
-Post each request as a separate comment for a back-and-forth review. The first agent to take the issue becomes its primary agent. Each agent resumes its own local session on the card, and every turn updates the status, run summary, and latest run ID. A new participant gets the task body, project instructions, up to 48,000 characters of prior deliveries, and up to 24,000 characters of visible comments through the triggering comment. The current instruction is preserved in full.
+Post each request as a separate comment for a back-and-forth review. Comment `@` mentions only choose the agent for that turn and do not change the card's default assignee. Each agent independently holds and resumes its own local session on the card—whether triggered by `@` or by setting the card to `待办` after keeping or switching the assignee—and every turn generates a new run ID and updates the status, run summary, and latest run ID. Both follow-up mentions and `待办` runs include the latest task body, project instructions, up to 48,000 characters of prior deliveries, and up to 24,000 characters of visible comments (including unmentioned supplement comments; comment triggers include visible comments through the triggering comment, and the current instruction is preserved in full).
+
+For example: Codex takes the first `待办` turn → you comment `@claude review the changes` (Claude starts its own session while the assignee stays Codex) → moving the card back to `待办` resumes Codex's session → changing the assignee to `Claude Code` and setting `待办` resumes Claude's session → switching back to `Codex` still resumes Codex's session.
 
 Comments can dispatch work in open statuses (`草稿`, `待办`, `执行中`, `待我验收`, and `需处理`). Cards in `完成` (done) or `放弃` (abandoned) skip comment scanning, ignore `@` mentions, and keep their status unchanged. The worker rechecks the card's latest status before claiming so a task closed right after a scan is not picked up. Comments can supply the request when the task body is empty. The worker still checks the title, project, directory, task type, and target CLI. Keep the discussion open until the worker picks it up. The worker polls [page-level comments](https://developers.notion.com/guides/data-apis/working-with-comments) and skips inline block discussions.
 
 ### Scheduling and duplicate prevention
 
-- Each poll processes comments before to-do cards from the same query. Projects with separate, non-overlapping directories can run concurrently, and worktree-enabled projects can run multiple cards concurrently in isolated worktrees. Direct-mode work in the same project, the same resolved directory, or nested directories runs serially (including against worktree cards on the same project), and the same card always runs serially. Waiting cards retain their status.
+- Each poll processes comments before to-do cards from the same query. When both `待办` and a comment `@` trigger for the same card, comments take precedence and the card is not dispatched twice (and any fresh `@` comment for the same target agent arriving in the narrow window before a `待办` claim is included in that run and marked triggered so the next poll will not replay it). Projects with separate, non-overlapping directories can run concurrently, and worktree-enabled projects can run multiple cards concurrently in isolated worktrees. Direct-mode work in the same project, the same resolved directory, or nested directories runs serially (including against worktree cards on the same project), and the same card always runs serially. Waiting cards retain their status.
 - Mention several agents to queue them in order. Each agent runs once per comment. Consecutive pending comments for the same agent on a card can be combined into one turn, with a separate receipt for each comment.
 - SQLite stores receipts by comment ID and agent. Once a comment has triggered an agent, use a new comment for another request. Bot-authored `@` comments posted through the Notion API also dispatch work and live steers. The worker filters its own posted comments by recorded comment ID, including replies attributed to a personal token.
 - The first initialization sets a cutoff for historical comments. The worker picks up later comments posted while it was offline. It skips comment scans on `完成` and `放弃` cards during both `run` and `once`, and records a per-card cutoff when a previously closed card is reopened so new `@` instructions work without replaying older `@` mentions from the closed period. Parent and child cards still schedule independently based on their own statuses.
@@ -279,7 +283,7 @@ The worker reconciles uncertain row creation by run ID. Statistics failures go t
 
 ## Explore a delivered result
 
-Copy an issue link from **Share → Copy link**. On the machine that ran the task, open an independent session to ask the primary agent about its changes or tests.
+Copy an issue link from **Share → Copy link**. On the machine that ran the task, open an independent session to ask the card's latest delivered assignee agent about its changes or tests.
 
 ```sh
 python3 -m notion_agent explain "<Notion issue link>"
@@ -291,7 +295,7 @@ From a different directory, specify the configuration file.
 python3 -m notion_agent --config /path/to/config.toml explain "<Notion issue link>"
 ```
 
-The command accepts standard page links on `notion.so`, `*.notion.site`, and `app.notion.com/p/...`, plus board previews with `?p=<page-id>`. It reads local history and selects the latest delivered primary-agent run, skipping secondary agents, pending deliveries, and manually resolved runs.
+The command accepts standard page links on `notion.so`, `*.notion.site`, and `app.notion.com/p/...`, plus board previews with `?p=<page-id>`. It reads local history and selects the latest delivered run for the card's effective assignee (including after switching assignees via `待办`), skipping one-turn `@` collaborator runs, pending deliveries, and manually resolved runs.
 
 - Codex opens `codex fork --sandbox read-only --cd <project-directory> <SESSION_ID>`.
 - Claude Code opens `claude --resume <SESSION_ID> --fork-session --permission-mode plan` in the project directory.
