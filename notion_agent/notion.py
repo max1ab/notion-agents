@@ -7,7 +7,7 @@ from contextlib import closing
 from datetime import datetime, timedelta, timezone
 import http.client
 from pathlib import Path
-from threading import Lock
+from threading import BoundedSemaphore, Lock
 import time
 import urllib.error
 import urllib.parse
@@ -21,6 +21,7 @@ from .images import (
     image_label,
 )
 from .markdown import TIMELINE_SECTION_TITLE, heading_block, timeline_entry_block
+from .timing import record_notion_request, sanitize_notion_path
 
 
 class NotionError(RuntimeError):
@@ -57,6 +58,8 @@ READ_RETRY_DELAYS = (0.5, 1.5)
 READ_TIMEOUT_RETRIES = 1
 TIMELINE_RECONCILE_DELAYS = (15, 30, 60)
 TIMELINE_MAX_WRITE_ATTEMPTS = 2
+MIN_REQUEST_INTERVAL_SECONDS = 0.35
+MAX_IN_FLIGHT_REQUESTS = 6
 
 
 def monotonic():
@@ -110,20 +113,56 @@ def same_timeline_block(actual, expected):
     )
 
 
+def _cached_me(client):
+    lock = getattr(client, "_cache_lock", None)
+    if lock is not None:
+        with lock:
+            return getattr(client, "_me_info", None)
+    return getattr(client, "_me_info", None)
+
+
+def _remember_me(client, me):
+    if not isinstance(me, dict) or not me.get("id"):
+        return
+    lock = getattr(client, "_cache_lock", None)
+    if lock is not None:
+        with lock:
+            client._me_info = me
+            client._timeline_author = me["id"]
+    else:
+        client._me_info = me
+        client._timeline_author = me["id"]
+
+
 def _remember_block_edited(client, block):
     if not isinstance(block, dict) or not block.get("id"):
         return
     if edited := block.get("last_edited_time"):
-        cache = getattr(client, "_block_edited_times", None)
-        if cache is None:
-            cache = client._block_edited_times = {}
-        cache[block["id"]] = edited
+        lock = getattr(client, "_cache_lock", None)
+        if lock is not None:
+            with lock:
+                cache = getattr(client, "_block_edited_times", None)
+                if cache is None:
+                    cache = client._block_edited_times = {}
+                cache[block["id"]] = edited
+        else:
+            cache = getattr(client, "_block_edited_times", None)
+            if cache is None:
+                cache = client._block_edited_times = {}
+            cache[block["id"]] = edited
 
 
 def _forget_block_edited(client, block_id):
-    cache = getattr(client, "_block_edited_times", None)
-    if cache is not None:
-        cache.pop(block_id, None)
+    lock = getattr(client, "_cache_lock", None)
+    if lock is not None:
+        with lock:
+            cache = getattr(client, "_block_edited_times", None)
+            if cache is not None:
+                cache.pop(block_id, None)
+    else:
+        cache = getattr(client, "_block_edited_times", None)
+        if cache is not None:
+            cache.pop(block_id, None)
 
 
 def _timeline_entry_fingerprint(author, meta, text):
@@ -287,13 +326,25 @@ def _read_body(notion, page_id, *, allow_images=False, start_index=1, source="bo
 
 
 class Notion:
-    def __init__(self, token, data_source_id, parent_property=None):
+    def __init__(
+        self,
+        token,
+        data_source_id,
+        parent_property=None,
+        *,
+        min_request_interval=MIN_REQUEST_INTERVAL_SECONDS,
+        max_in_flight=MAX_IN_FLIGHT_REQUESTS,
+    ):
         self.token = token
         self.configured_parent_property = parent_property
         self.parent_property = None
         self.source = data_source_id
+        self.min_request_interval = max(0.0, float(min_request_interval))
+        self.max_in_flight = max(1, int(max_in_flight))
         self.last_request = 0.0
         self.request_lock = Lock()
+        self._in_flight_sem = BoundedSemaphore(self.max_in_flight)
+        self._cache_lock = Lock()
 
     def request(self, method, path, body=None):
         """Retry idempotent reads on transient failures and any request on 429.
@@ -302,47 +353,113 @@ class Notion:
         """
         retryable_read = is_retryable_read(method, path)
         timeout = READ_TIMEOUT_SECONDS if retryable_read else WRITE_TIMEOUT_SECONDS
+        interval = getattr(self, "min_request_interval", MIN_REQUEST_INTERVAL_SECONDS)
+        sem = getattr(self, "_in_flight_sem", None)
+        endpoint = sanitize_notion_path(path)
+        total_start = time.monotonic()
+        rate_wait_s = 0.0
+        http_s = 0.0
+        retry_wait_s = 0.0
+        attempts = 0
         rate_limit_attempts = 0
         transient_attempts = 0
         timeout_retries = 0
-        while True:
-            with self.request_lock:
-                current = time.monotonic()
-                slot = max(current, self.last_request + 0.35)
-                self.last_request = slot
-            time.sleep(slot - current)
-            req = urllib.request.Request("https://api.notion.com/v1/" + path,
-                data=json.dumps(body).encode() if body is not None else None,
-                headers={"Authorization": "Bearer " + self.token,
-                         "Notion-Version": "2026-03-11", "Content-Type": "application/json"}, method=method)
-            try:
-                with urllib.request.urlopen(req, timeout=timeout) as response:
-                    return json.load(response)
-            except urllib.error.HTTPError as error:
-                status = error.code
-                retry_after = error.headers.get("Retry-After") if error.headers else None
-                error.close()
-                if status == 429:
-                    if rate_limit_attempts >= 4:
-                        raise NotionRequestRejected("Notion 限流，稍后重试") from None
-                    time.sleep(_retry_after_seconds(retry_after, 2 ** rate_limit_attempts))
-                    rate_limit_attempts += 1
-                    continue
-                if retryable_read and status >= 500 and transient_attempts < len(READ_RETRY_DELAYS):
-                    time.sleep(READ_RETRY_DELAYS[transient_attempts])
-                    transient_attempts += 1
-                    continue
-                failure = NotionRequestRejected if status in (400, 401, 403, 404, 413, 422) else NotionError
-                raise failure(f"Notion {method} {path}: HTTP {status}") from None
-            except (urllib.error.URLError, TimeoutError, OSError, http.client.HTTPException) as error:
-                if retryable_read and transient_attempts < len(READ_RETRY_DELAYS):
-                    if not _is_timeout_error(error) or timeout_retries < READ_TIMEOUT_RETRIES:
-                        if _is_timeout_error(error):
-                            timeout_retries += 1
-                        time.sleep(READ_RETRY_DELAYS[transient_attempts])
-                        transient_attempts += 1
-                        continue
-                raise NotionError(f"Notion {method} {path}: 网络错误或响应不确定") from None
+        last_status = None
+        outcome = "error"
+        try:
+            while True:
+                attempts += 1
+                if sem is not None:
+                    sem.acquire()
+                try:
+                    with self.request_lock:
+                        current = time.monotonic()
+                        slot = max(current, self.last_request + interval)
+                        self.last_request = slot
+                    wait_for_slot = max(0.0, slot - current)
+                    if wait_for_slot > 0:
+                        sleep_start = time.monotonic()
+                        time.sleep(wait_for_slot)
+                        rate_wait_s += time.monotonic() - sleep_start
+                    req = urllib.request.Request(
+                        "https://api.notion.com/v1/" + path,
+                        data=json.dumps(body).encode() if body is not None else None,
+                        headers={
+                            "Authorization": "Bearer " + self.token,
+                            "Notion-Version": "2026-03-11",
+                            "Content-Type": "application/json",
+                        },
+                        method=method,
+                    )
+                    http_start = time.monotonic()
+                    try:
+                        with urllib.request.urlopen(req, timeout=timeout) as response:
+                            last_status = getattr(response, "status", 200)
+                            payload = json.load(response)
+                            http_s += time.monotonic() - http_start
+                            outcome = "ok"
+                            return payload
+                    except urllib.error.HTTPError as error:
+                        http_s += time.monotonic() - http_start
+                        status = error.code
+                        last_status = status
+                        retry_after = error.headers.get("Retry-After") if error.headers else None
+                        error.close()
+                        if status == 429:
+                            if rate_limit_attempts >= 4:
+                                outcome = "rejected"
+                                raise NotionRequestRejected("Notion 限流，稍后重试") from None
+                            delay = _retry_after_seconds(retry_after, 2 ** rate_limit_attempts)
+                            with self.request_lock:
+                                self.last_request = max(self.last_request, time.monotonic() + delay)
+                            rate_limit_attempts += 1
+                            retry_delay = delay
+                        elif retryable_read and status >= 500 and transient_attempts < len(READ_RETRY_DELAYS):
+                            retry_delay = READ_RETRY_DELAYS[transient_attempts]
+                            transient_attempts += 1
+                        else:
+                            if status in (400, 401, 403, 404, 413, 422):
+                                outcome = "rejected"
+                                failure = NotionRequestRejected
+                            else:
+                                outcome = "error"
+                                failure = NotionError
+                            raise failure(f"Notion {method} {path}: HTTP {status}") from None
+                    except (urllib.error.URLError, TimeoutError, OSError, http.client.HTTPException) as error:
+                        http_s += time.monotonic() - http_start
+                        timed_out = _is_timeout_error(error)
+                        if retryable_read and transient_attempts < len(READ_RETRY_DELAYS):
+                            if not timed_out or timeout_retries < READ_TIMEOUT_RETRIES:
+                                if timed_out:
+                                    timeout_retries += 1
+                                retry_delay = READ_RETRY_DELAYS[transient_attempts]
+                                transient_attempts += 1
+                            else:
+                                outcome = "timeout"
+                                raise NotionError(f"Notion {method} {path}: 网络错误或响应不确定") from None
+                        else:
+                            outcome = "timeout" if timed_out else "error"
+                            raise NotionError(f"Notion {method} {path}: 网络错误或响应不确定") from None
+                finally:
+                    if sem is not None:
+                        sem.release()
+                retry_sleep_start = time.monotonic()
+                time.sleep(retry_delay)
+                retry_wait_s += time.monotonic() - retry_sleep_start
+        finally:
+            total_ms = (time.monotonic() - total_start) * 1000.0
+            record_notion_request(
+                method=method,
+                endpoint=endpoint,
+                duration_ms=total_ms,
+                http_ms=http_s * 1000.0,
+                rate_wait_ms=rate_wait_s * 1000.0,
+                retry_wait_ms=retry_wait_s * 1000.0,
+                attempts=attempts,
+                retries=max(0, attempts - 1),
+                status=last_status,
+                outcome=outcome,
+            )
 
     def source_schema(self):
         return self.request("GET", "data_sources/" + self.source)
@@ -524,33 +641,69 @@ class Notion:
         parsed = urllib.parse.urlsplit(url)
         if parsed.scheme.lower() not in ("https", "http"):
             raise ImageDownloadError(f"不支持的下载地址协议：{parsed.scheme or '空'}")
-        for attempt in range(3):
-            req = urllib.request.Request(url, headers={"User-Agent": "notion-agent-server/0.1"}, method="GET")
-            try:
-                with urllib.request.urlopen(req, timeout=30) as response:
-                    chunks = []
-                    total = 0
-                    while part := response.read(65536):
-                        total += len(part)
-                        if total > max_bytes:
-                            raise ImageDownloadError(f"图片体积超过上限（{max_bytes // (1024 * 1024)} MiB）")
-                        chunks.append(part)
-                    return b"".join(chunks)
-            except ImageDownloadError:
-                raise
-            except urllib.error.HTTPError as error:
-                status = error.code
-                error.close()
-                if status >= 500 and attempt < 2:
-                    time.sleep(0.5 * (attempt + 1))
-                    continue
-                raise ImageDownloadError(f"HTTP {status}", status=status) from None
-            except (urllib.error.URLError, TimeoutError, OSError) as error:
-                if attempt < 2:
-                    time.sleep(0.5 * (attempt + 1))
-                    continue
-                raise ImageDownloadError(f"网络错误或超时（{type(error).__name__}）") from None
-        raise ImageDownloadError("下载重试次数耗尽")
+        total_start = time.monotonic()
+        http_s = 0.0
+        retry_wait_s = 0.0
+        attempts = 0
+        last_status = None
+        outcome = "error"
+        try:
+            for attempt in range(3):
+                attempts += 1
+                req = urllib.request.Request(url, headers={"User-Agent": "notion-agent-server/0.1"}, method="GET")
+                http_start = time.monotonic()
+                try:
+                    with urllib.request.urlopen(req, timeout=30) as response:
+                        last_status = getattr(response, "status", 200)
+                        chunks = []
+                        total = 0
+                        while part := response.read(65536):
+                            total += len(part)
+                            if total > max_bytes:
+                                outcome = "rejected"
+                                raise ImageDownloadError(f"图片体积超过上限（{max_bytes // (1024 * 1024)} MiB）")
+                            chunks.append(part)
+                        http_s += time.monotonic() - http_start
+                        outcome = "ok"
+                        return b"".join(chunks)
+                except ImageDownloadError:
+                    http_s += time.monotonic() - http_start
+                    raise
+                except urllib.error.HTTPError as error:
+                    http_s += time.monotonic() - http_start
+                    status = error.code
+                    last_status = status
+                    error.close()
+                    if status >= 500 and attempt < 2:
+                        sleep_start = time.monotonic()
+                        time.sleep(0.5 * (attempt + 1))
+                        retry_wait_s += time.monotonic() - sleep_start
+                        continue
+                    outcome = "rejected" if status < 500 else "error"
+                    raise ImageDownloadError(f"HTTP {status}", status=status) from None
+                except (urllib.error.URLError, TimeoutError, OSError) as error:
+                    http_s += time.monotonic() - http_start
+                    if attempt < 2:
+                        sleep_start = time.monotonic()
+                        time.sleep(0.5 * (attempt + 1))
+                        retry_wait_s += time.monotonic() - sleep_start
+                        continue
+                    outcome = "timeout" if _is_timeout_error(error) else "error"
+                    raise ImageDownloadError(f"网络错误或超时（{type(error).__name__}）") from None
+            raise ImageDownloadError("下载重试次数耗尽")
+        finally:
+            record_notion_request(
+                method="GET",
+                endpoint="download_image",
+                duration_ms=(time.monotonic() - total_start) * 1000.0,
+                http_ms=http_s * 1000.0,
+                rate_wait_ms=0.0,
+                retry_wait_ms=retry_wait_s * 1000.0,
+                attempts=attempts,
+                retries=max(0, attempts - 1),
+                status=last_status,
+                outcome=outcome,
+            )
 
     def update_timings(self, page_id, stats):
         if getattr(self, "timing_enabled", False) and stats:
@@ -648,12 +801,30 @@ class Notion:
         actor = comment.get("created_by", {})
         if actor.get("type"):
             return actor["type"] == "bot"
-        if not hasattr(self, "_comment_authors"):
-            self._comment_authors = {}
         actor_id = actor["id"]
-        if actor_id not in self._comment_authors:
-            self._comment_authors[actor_id] = self.request("GET", "users/" + actor_id)["type"]
-        return self._comment_authors[actor_id] == "bot"
+        lock = getattr(self, "_cache_lock", None)
+        if lock is not None:
+            with lock:
+                cache = getattr(self, "_comment_authors", None)
+                if cache is not None and actor_id in cache:
+                    return cache[actor_id] == "bot"
+        else:
+            cache = getattr(self, "_comment_authors", None)
+            if cache is not None and actor_id in cache:
+                return cache[actor_id] == "bot"
+        actor_type = self.request("GET", "users/" + actor_id)["type"]
+        if lock is not None:
+            with lock:
+                cache = getattr(self, "_comment_authors", None)
+                if cache is None:
+                    cache = self._comment_authors = {}
+                cache[actor_id] = actor_type
+        else:
+            cache = getattr(self, "_comment_authors", None)
+            if cache is None:
+                cache = self._comment_authors = {}
+            cache[actor_id] = actor_type
+        return actor_type == "bot"
 
     def children(self, block_id):
         cursor = None
@@ -753,9 +924,17 @@ class Notion:
         return created_ids
 
     def timeline_author_id(self):
-        if not hasattr(self, "_timeline_author"):
-            self._timeline_author = self.request("GET", "users/me")["id"]
-        return self._timeline_author
+        lock = getattr(self, "_cache_lock", None)
+        if lock is not None:
+            with lock:
+                author = getattr(self, "_timeline_author", None)
+        else:
+            author = getattr(self, "_timeline_author", None)
+        if author is not None:
+            return author
+        me = self.request("GET", "users/me")
+        _remember_me(self, me)
+        return me["id"]
 
     def is_timeline_section(self, block):
         data = block.get("heading_2", {})
@@ -980,7 +1159,10 @@ class Notion:
                 break
             cursor = result["next_cursor"]
         if "baseline_ids" not in operation:
-            me = yield "GET", "users/me"
+            me = _cached_me(self)
+            if me is None:
+                me = yield "GET", "users/me"
+                _remember_me(self, me)
             owner = me.get("bot", {}).get("owner", {})
             actors = [me["id"]]
             if owner.get("type") == "user" and owner.get("user", {}).get("id"):

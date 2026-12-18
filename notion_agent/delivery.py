@@ -4,6 +4,7 @@ import asyncio
 import copy
 import inspect
 import logging
+import sqlite3
 from datetime import datetime, timedelta, timezone
 
 from .lifecycle import CLOSED_STATUSES, is_closed_status
@@ -22,6 +23,14 @@ from .progress import (
     parse_iso,
 )
 from .store import recorded_triggers, updates_issue_status
+from .timing import (
+    RequestAccumulator,
+    elapsed_ms,
+    emit_timing,
+    estimate_wall_clock_ms,
+    monotonic,
+    timing_scope,
+)
 
 log = logging.getLogger(__name__)
 
@@ -105,6 +114,29 @@ class Delivery:
     def _flush_stats(self, run=None):
         return self._worker.flush_stats(run)
 
+    async def _flush_stats_async(self, run=None):
+        return await self._worker.flush_stats_async(run)
+
+    def _page_update_lock(self, page_id: str):
+        getter = getattr(self._worker, "_page_update_lock", None)
+        return getter(page_id) if getter is not None else asyncio.Lock()
+
+    def _schedule_stats(self):
+        schedule = getattr(self._worker, "schedule_stats", None)
+        if schedule is not None:
+            schedule()
+        else:
+            self._flush_stats()
+
+    def _finish_to_delivery_metric(self, run):
+        monotonics = getattr(self._worker, "_run_monotonics", None) or {}
+        run_mono = monotonics.get(run["id"]) or {}
+        finished_mono = run_mono.get("finished_at")
+        if finished_mono is not None:
+            return elapsed_ms(finished_mono), False
+        est = estimate_wall_clock_ms(run.get("ended_at"))
+        return est, (est is not None)
+
     def pending_tasks(self):
         return [task for task in (self.claim_notice_task, self.reply_notice_task) if task is not None]
 
@@ -139,27 +171,162 @@ class Delivery:
         except NotionError as error:
             log.warning("回写重试摘要待重试：%s", error)
 
+    async def sync_delivery_retry_summary_async(self, run, current_time=None):
+        if run.get("phase") != "delivering" or not updates_issue_status(run):
+            return
+        latest = self.store.latest_status_run(run["page_id"])
+        stored = self.store.get(run["id"])
+        if not latest or latest["id"] != run["id"] or not stored or stored.get("phase") != "delivering":
+            return
+        summary = format_delivery_retry_summary(run, current_time or self._now())
+        if not summary or summary == run.get("last_retry_summary"):
+            return
+        try:
+            async with self._page_update_lock(run["page_id"]):
+                latest = self.store.latest_status_run(run["page_id"])
+                stored = self.store.get(run["id"])
+                if (run.get("phase") != "delivering" or not latest or latest["id"] != run["id"]
+                        or not stored or stored.get("phase") != "delivering"):
+                    return
+                page = await asyncio.to_thread(self.notion.page, run["page_id"])
+                if page.get("archived") or page.get("in_trash"):
+                    return
+                if self.lifecycle.observe_page(page):
+                    return
+                route_ok = await asyncio.to_thread(self._route_matches, page, copy.deepcopy(run))
+                if (value(page, "最近运行 ID") != run["id"]
+                        or value(page, "状态") != "执行中"
+                        or not route_ok):
+                    return
+                latest = self.store.latest_status_run(run["page_id"])
+                stored = self.store.get(run["id"])
+                if (run.get("phase") != "delivering" or not latest or latest["id"] != run["id"]
+                        or not stored or stored.get("phase") != "delivering"):
+                    return
+                if value(page, "运行摘要") != summary:
+                    await asyncio.to_thread(self.notion.update, run["page_id"], summary=summary)
+                run["last_retry_summary"] = summary
+                self.store.put(run)
+        except NotionError as error:
+            log.warning("回写重试摘要待重试：%s", error)
+
     def try_deliver(self, run):
         """The sealed result is already local; delivery failures stay with this issue."""
         if self._is_process_alive(run):
             log.warning("运行 %s 的进程尚未结束，暂不交付", run["id"])
             return
-        try:
-            self.deliver(run)
-        except Exception as error:
-            failed_at = self._now()
-            stage = "核对对话记录回写" if isinstance(error, TimelineReconcilePending) else "结果待回写"
-            run.update(
-                delivery_error=f"{type(error).__name__}: {error}",
-                delivery_first_failed_at=run.get("delivery_first_failed_at") or failed_at,
-                delivery_failed_at=failed_at,
-                delivery_attempts=run.get("delivery_attempts", 0) + 1,
-                delivery_retry_stage=stage,
-            )
-            self.store.put(run)
-            log.error("交付 %s 暂未完成，只暂停该任务：%s", run["id"], run["delivery_error"])
-            self.sync_delivery_retry_summary(run, failed_at)
+        start = monotonic()
+        acc = RequestAccumulator()
+        outcome = "error"
+        with timing_scope(
+            page_id=run["page_id"],
+            run_id=run["id"],
+            agent=run.get("agent"),
+            phase="delivery",
+            accumulator=acc,
+        ):
+            try:
+                self.deliver(run)
+                outcome = "completed" if run.get("phase") == "complete" else (
+                    "hold" if run.get("phase") == "hold" else "closed"
+                )
+            except Exception as error:
+                failed_at = self._now()
+                stage = "核对对话记录回写" if isinstance(error, TimelineReconcilePending) else "结果待回写"
+                outcome = "retry_pending" if isinstance(error, TimelineReconcilePending) else "error"
+                run.update(
+                    delivery_error=f"{type(error).__name__}: {error}",
+                    delivery_first_failed_at=run.get("delivery_first_failed_at") or failed_at,
+                    delivery_failed_at=failed_at,
+                    delivery_attempts=run.get("delivery_attempts", 0) + 1,
+                    delivery_retry_stage=stage,
+                )
+                self.store.put(run)
+                log.error("交付 %s 暂未完成，只暂停该任务：%s", run["id"], run["delivery_error"])
+                self.sync_delivery_retry_summary(run, failed_at)
+            finally:
+                finish_ms, finish_est = self._finish_to_delivery_metric(run)
+                emit_timing(
+                    "delivery_writeback",
+                    duration_ms=elapsed_ms(start),
+                    finish_to_delivery_ms=finish_ms,
+                    finish_to_delivery_estimated=finish_est if finish_ms is not None else None,
+                    delivery_format=run.get("delivery_format", "legacy"),
+                    attempt=int(run.get("delivery_attempts", 0)) + (1 if outcome == "completed" else 0),
+                    outcome=outcome,
+                    **acc.snapshot(),
+                )
+                if outcome in ("completed", "closed"):
+                    emitter = getattr(self._worker, "_emit_run_summary", None)
+                    if emitter is not None:
+                        emitter(run, finish_to_delivery_ms=finish_ms, finish_to_delivery_estimated=finish_est)
         self._flush_stats(run)
+
+    async def try_deliver_async(self, run, *, initial_page=None, background=False):
+        """Non-blocking delivery path keeping all Notion HTTP I/O off the event loop."""
+        if await asyncio.to_thread(self._is_process_alive, run):
+            log.warning("运行 %s 的进程尚未结束，暂不交付", run["id"])
+            return
+        start = monotonic()
+        acc = RequestAccumulator()
+        metrics: dict[str, float] = {}
+        outcome = "error"
+        with timing_scope(
+            page_id=run["page_id"],
+            run_id=run["id"],
+            agent=run.get("agent"),
+            phase="delivery",
+            accumulator=acc,
+        ):
+            try:
+                await self.deliver_async(
+                    run,
+                    initial_page=initial_page,
+                    background=background,
+                    metrics=metrics,
+                )
+                outcome = "completed" if run.get("phase") == "complete" else (
+                    "hold" if run.get("phase") == "hold" else "closed"
+                )
+            except asyncio.CancelledError:
+                outcome = "cancelled"
+                raise
+            except Exception as error:
+                failed_at = self._now()
+                stage = "核对对话记录回写" if isinstance(error, TimelineReconcilePending) else "结果待回写"
+                outcome = "retry_pending" if isinstance(error, TimelineReconcilePending) else "error"
+                run.update(
+                    delivery_error=f"{type(error).__name__}: {error}",
+                    delivery_first_failed_at=run.get("delivery_first_failed_at") or failed_at,
+                    delivery_failed_at=failed_at,
+                    delivery_attempts=run.get("delivery_attempts", 0) + 1,
+                    delivery_retry_stage=stage,
+                )
+                self.store.put(run)
+                log.error("交付 %s 暂未完成，只暂停该任务：%s", run["id"], run["delivery_error"])
+                await self.sync_delivery_retry_summary_async(run, failed_at)
+            finally:
+                finish_ms, finish_est = self._finish_to_delivery_metric(run)
+                emit_timing(
+                    "delivery_writeback",
+                    duration_ms=elapsed_ms(start),
+                    body_write_ms=metrics.get("body_write_ms"),
+                    status_update_ms=metrics.get("status_update_ms"),
+                    finish_to_delivery_ms=finish_ms,
+                    finish_to_delivery_estimated=finish_est if finish_ms is not None else None,
+                    delivery_format=run.get("delivery_format", "legacy"),
+                    attempt=int(run.get("delivery_attempts", 0)) + (1 if outcome == "completed" else 0),
+                    outcome=outcome,
+                    **acc.snapshot(),
+                )
+                if outcome in ("completed", "closed"):
+                    emitter = getattr(self._worker, "_emit_run_summary", None)
+                    if emitter is not None:
+                        emitter(run, finish_to_delivery_ms=finish_ms, finish_to_delivery_estimated=finish_est)
+        if background:
+            self._schedule_stats()
+        else:
+            await self._flush_stats_async(run)
 
     def complete(self, run, *, delivered_at=None, reply_notice=False):
         run["phase"] = "complete"
@@ -396,6 +563,244 @@ class Delivery:
         log.info("正文交付 %s -> %s", run["id"], run["target_status"])
         if should_notify:
             self.attempt_reply_notice_sync(run["id"], run_ref=run, verified_page=page)
+
+    async def handoff_timeline_uncertain_async(self, run):
+        reason = run["timeline_uncertain"]
+        if updates_issue_status(run):
+            async with self._page_update_lock(run["page_id"]):
+                page = await asyncio.to_thread(self.notion.page, run["page_id"])
+                if self.lifecycle.observe_page(page):
+                    return
+                route_ok = await asyncio.to_thread(self._route_matches, page, copy.deepcopy(run))
+                if (not page.get("archived") and not page.get("in_trash")
+                        and value(page, "最近运行 ID") == run["id"]
+                        and route_ok
+                        and value(page, "状态") in ("执行中", "需处理")):
+                    summary = f"对话记录回写结果未确认，已转人工处理：{reason}"
+                    await asyncio.to_thread(self.notion.update, run["page_id"], status="需处理", summary=summary)
+                    run["target_status"] = "需处理"
+        run.update(
+            phase="hold",
+            delivery_error=f"TimelineWriteUncertain: {reason}",
+        )
+        self.store.put(run, stats=self._execution_stats(run))
+        log.error("运行 %s 对话记录回写结果不明确，已转人工处理：%s", run["id"], reason)
+
+    async def deliver_async(self, run, *, initial_page=None, background=False, metrics=None):
+        page = initial_page if initial_page is not None else await asyncio.to_thread(self.notion.page, run["page_id"])
+        if page.get("archived") or page.get("in_trash"):
+            raise NotionError("任务页已删除或移入回收站；本地结果已保留，恢复页面后自动补交")
+        if self.lifecycle.observe_page(page):
+            return
+        route_ok = await asyncio.to_thread(self._route_matches, page, copy.deepcopy(run))
+        if not updates_issue_status(run):
+            if not route_ok:
+                run.update(phase="hold", error="附属 Agent 执行期间路由变化，请人工对账")
+                self.store.put(run)
+                return
+            if run.get("delivery_format") == "page_timeline":
+                await self.deliver_timeline_async(run, background=background, metrics=metrics)
+            else:
+                await self.deliver_conversation_async(run, metrics=metrics)
+            return
+        remote_id = value(page, "最近运行 ID")
+        if remote_id != run["id"] or not route_ok:
+            run.update(phase="hold", error="Notion 运行 ID 或路由被修改，已暂停回写；人工核对后 resolve")
+            self.store.put(run)
+            return
+        if value(page, "状态") not in ("执行中", run["target_status"]):
+            run.update(phase="hold", error="Notion 状态被人工修改，保留本地交付，等待人工对账")
+            self.store.put(run)
+            return
+        if run.get("delivery_format") == "page_timeline":
+            await self.deliver_timeline_async(run, background=background, metrics=metrics)
+            return
+        if run.get("delivery_format") == "conversation":
+            await self.deliver_conversation_async(run, metrics=metrics)
+            return
+        body_start = monotonic()
+        for index, chunk in enumerate(run["chunks"]):
+            key = str(index)
+            if key not in run["sent_chunks"]:
+                marker = f"Agent result · {run['id']} · {index + 1}/{len(run['chunks'])}"
+                block_id = await asyncio.to_thread(self.notion.result_chunk, run["page_id"], marker, chunk)
+                run["sent_chunks"][key] = block_id
+                self.store.put(run)
+        if metrics is not None:
+            metrics["body_write_ms"] = elapsed_ms(body_start)
+        if self.config.comments and not run.get("comment_sent"):
+            await asyncio.to_thread(
+                self.notion.comment,
+                run["page_id"],
+                f"[notion-agent:{run['id']}:delivery]",
+                f"{run['target_status']}；{run['machine']} / {run['agent']}。完整结果见本页 Agent result。",
+            )
+            run["comment_sent"] = True
+            self.store.put(run)
+        status_start = monotonic()
+        async with self._page_update_lock(run["page_id"]):
+            page = await asyncio.to_thread(self.notion.page, run["page_id"])
+            if self.lifecycle.observe_page(page):
+                return
+            route_ok = await asyncio.to_thread(self._route_matches, page, copy.deepcopy(run))
+            if (value(page, "最近运行 ID") != run["id"] or not route_ok
+                    or value(page, "状态") not in ("执行中", run["target_status"])):
+                run.update(phase="hold", error="交付期间路由或状态变化，请人工对账")
+                self.store.put(run)
+                return
+            delivered_at = self._now()
+            summary = format_final_summary(run, delivered_at)
+            await asyncio.to_thread(self.notion.update, run["page_id"], status=run["target_status"], summary=summary)
+        if metrics is not None:
+            metrics["status_update_ms"] = elapsed_ms(status_start)
+        self.complete(run, delivered_at=delivered_at)
+        log.info("交付 %s -> %s", run["id"], run["target_status"])
+
+    async def deliver_conversation_async(self, run, *, metrics=None):
+        claim = run.get("comment_operations", {}).get("claim")
+        if claim is not None:
+            if not claim.get("comment_id") and not claim.get("notice_stopped"):
+                self.store.put(run, claim_notice=True)
+                self.schedule_claim_notices()
+            elif claim.get("remote_discussion_id") and not run.get("discussion_id") and "reply-0" not in run["comment_operations"]:
+                run["discussion_id"] = claim["remote_discussion_id"]
+        body_start = monotonic()
+        discussion_id = run.get("discussion_id")
+        post_async = getattr(self.notion, "post_comment_async", None)
+        for index, chunk in enumerate(run["reply_chunks"]):
+            key = f"reply-{index}"
+            operation = run.setdefault("comment_operations", {}).setdefault(key, {})
+            display_name = "调度程序" if key == "claim" or key.startswith("stop-") else run["agent"]
+            if post_async is not None:
+                _, discussion_id = await post_async(
+                    run["page_id"], chunk, operation, lambda: self.store.put(run),
+                    discussion_id, display_name=display_name,
+                )
+            else:
+                _, discussion_id = await asyncio.to_thread(
+                    self.notion.post_comment,
+                    run["page_id"], chunk, operation, lambda: self.store.put(run),
+                    discussion_id, display_name=display_name,
+                )
+            run["discussion_id"] = discussion_id
+            self.store.put(run)
+        if metrics is not None:
+            metrics["body_write_ms"] = elapsed_ms(body_start)
+        status_start = monotonic()
+        if not updates_issue_status(run):
+            page = await asyncio.to_thread(self.notion.page, run["page_id"])
+            if self.lifecycle.observe_page(page):
+                return
+            route_ok = await asyncio.to_thread(self._route_matches, page, copy.deepcopy(run))
+            if not route_ok:
+                run.update(phase="hold", error="附属 Agent 交付期间路由变化，请人工对账")
+                self.store.put(run)
+            else:
+                if metrics is not None:
+                    metrics["status_update_ms"] = elapsed_ms(status_start)
+                self.complete(run, delivered_at=self._now())
+            return
+        async with self._page_update_lock(run["page_id"]):
+            page = await asyncio.to_thread(self.notion.page, run["page_id"])
+            if self.lifecycle.observe_page(page):
+                return
+            route_ok = await asyncio.to_thread(self._route_matches, page, copy.deepcopy(run))
+            if (value(page, "最近运行 ID") != run["id"] or not route_ok
+                    or value(page, "状态") not in ("执行中", run["target_status"])):
+                run.update(phase="hold", error="交付期间路由或状态变化，请人工对账")
+                self.store.put(run)
+                return
+            delivered_at = self._now()
+            summary = format_final_summary(run, delivered_at)
+            await asyncio.to_thread(self.notion.update, run["page_id"], status=run["target_status"], summary=summary)
+        if metrics is not None:
+            metrics["status_update_ms"] = elapsed_ms(status_start)
+        self.complete(run, delivered_at=delivered_at)
+        log.info("评论交付 %s -> %s", run["id"], run["target_status"])
+
+    async def deliver_timeline_async(self, run, *, background=False, metrics=None):
+        if run.get("timeline_uncertain"):
+            await self.handoff_timeline_uncertain_async(run)
+            return
+        claim = run.get("comment_operations", {}).get("claim")
+        if claim is not None:
+            if not claim.get("comment_id") and not claim.get("notice_stopped"):
+                self.store.put(run, claim_notice=True)
+                self.schedule_claim_notices()
+            elif claim.get("remote_discussion_id") and not run.get("discussion_id") and "reply-notice" not in run["comment_operations"]:
+                run["discussion_id"] = claim["remote_discussion_id"]
+        operation = run.setdefault("timeline_delivery", {})
+        if not operation.get("written"):
+            body_start = monotonic()
+            try:
+                def write_timeline():
+                    persist = lambda: self.store.put(run)
+                    section_id = self._ensure_timeline_section(run["page_id"], operation, persist)
+                    if self.ensure_user_timeline_entry(run, section_id):
+                        section_id = self._ensure_timeline_section(run["page_id"], operation, persist)
+                    self.notion.append_timeline_entry(
+                        section_id, run["agent"], run["timeline_meta"], run["timeline_answer"],
+                        operation, persist,
+                    )
+
+                await asyncio.to_thread(write_timeline)
+            except TimelineWriteUncertain as error:
+                if metrics is not None:
+                    metrics["body_write_ms"] = elapsed_ms(body_start)
+                run["timeline_uncertain"] = str(error)
+                run["delivery_error"] = f"{type(error).__name__}: {error}"
+                self.store.put(run)
+                await self.handoff_timeline_uncertain_async(run)
+                return
+            if metrics is not None:
+                metrics["body_write_ms"] = elapsed_ms(body_start)
+        status_start = monotonic()
+        if not updates_issue_status(run):
+            page = await asyncio.to_thread(self.notion.page, run["page_id"])
+            if page.get("archived") or page.get("in_trash"):
+                raise NotionError("任务页已删除或移入回收站；本地结果已保留，恢复页面后自动补交")
+            if self.lifecycle.observe_page(page):
+                return
+            route_ok = await asyncio.to_thread(self._route_matches, page, copy.deepcopy(run))
+            if not route_ok:
+                run.update(phase="hold", error="附属 Agent 交付期间路由变化，请人工对账")
+                self.store.put(run)
+                return
+            if metrics is not None:
+                metrics["status_update_ms"] = elapsed_ms(status_start)
+            should_notify = self._prepare_reply_notice(run, page)
+            self.complete(run, delivered_at=self._now(), reply_notice=should_notify)
+            if should_notify:
+                if background:
+                    self.schedule_reply_notices()
+                else:
+                    await self.attempt_reply_notice_async(run["id"], run_ref=run, verified_page=page)
+            return
+        async with self._page_update_lock(run["page_id"]):
+            page = await asyncio.to_thread(self.notion.page, run["page_id"])
+            if page.get("archived") or page.get("in_trash"):
+                raise NotionError("任务页已删除或移入回收站；本地结果已保留，恢复页面后自动补交")
+            if self.lifecycle.observe_page(page):
+                return
+            route_ok = await asyncio.to_thread(self._route_matches, page, copy.deepcopy(run))
+            if (value(page, "最近运行 ID") != run["id"] or not route_ok
+                    or value(page, "状态") not in ("执行中", run["target_status"])):
+                run.update(phase="hold", error="交付期间路由或状态变化，请人工对账")
+                self.store.put(run)
+                return
+            delivered_at = self._now()
+            summary = format_final_summary(run, delivered_at)
+            await asyncio.to_thread(self.notion.update, run["page_id"], status=run["target_status"], summary=summary)
+        if metrics is not None:
+            metrics["status_update_ms"] = elapsed_ms(status_start)
+        should_notify = self._prepare_reply_notice(run, page)
+        self.complete(run, delivered_at=delivered_at, reply_notice=should_notify)
+        log.info("正文交付 %s -> %s", run["id"], run["target_status"])
+        if should_notify:
+            if background:
+                self.schedule_reply_notices()
+            else:
+                await self.attempt_reply_notice_async(run["id"], run_ref=run, verified_page=page)
 
     # --- Independent comment notices (claim & reply-notice) ---
 
@@ -651,35 +1056,117 @@ class Delivery:
         except Exception as error:
             self._handle_notice_error(run_id, kind, error, run_ref=run_ref)
 
+    async def attempt_reply_notice_async(self, run_id, *, run_ref=None, verified_page=None):
+        """Non-blocking immediate completion notice after delivery completes; never fails delivery."""
+        kind = "reply-notice"
+        done = self._notice_done_fn(kind)
+        start = monotonic()
+        outcome = "skipped"
+        page_id = run_ref["page_id"] if run_ref else None
+        try:
+            run, operation = self._check_preconditions(run_id, kind, run_ref=run_ref)
+            if run is None:
+                return
+            page_id = run["page_id"]
+            with timing_scope(page_id=page_id, run_id=run_id, agent=run.get("agent"), phase="notice"):
+                if verified_page is None:
+                    state, detail = await asyncio.to_thread(self._check_notice_page, copy.deepcopy(run), kind)
+                    if state == "unknown":
+                        outcome = "deferred"
+                        log.warning("完成通知 %s 暂无法核对卡片状态，保留队列待下轮核对：%s", run_id, detail)
+                        return
+                    if state == "closed":
+                        outcome = "closed"
+                        self.lifecycle.handle_closed_page(detail)
+                        done(run_id)
+                        return
+                    if state == "stale":
+                        outcome = "skipped"
+                        done(run_id)
+                        return
+                    if state != "open":
+                        raise NotionError("任务页不可用或路由已变化")
+                elif self.lifecycle.observe_page(verified_page):
+                    outcome = "closed"
+                    done(run_id)
+                    return
+                message, display_name, discussion_id = self._notice_payload(run, kind, operation)
+                persist = self._make_notice_persist(run_id, kind, operation, run_ref=run_ref)
+                post_async = getattr(self.notion, "post_comment_async", None)
+                if post_async is not None:
+                    await post_async(run["page_id"], message, operation, persist, discussion_id, display_name=display_name)
+                else:
+                    await asyncio.to_thread(
+                        self.notion.post_comment,
+                        run["page_id"], message, operation, persist, discussion_id,
+                        display_name=display_name,
+                    )
+                done(run_id)
+                outcome = "sent"
+        except Exception as error:
+            outcome = "error"
+            self._handle_notice_error(run_id, kind, error, run_ref=run_ref)
+        finally:
+            if page_id is not None:
+                emit_timing(
+                    "delivery_notice",
+                    page_id=page_id,
+                    run_id=run_id,
+                    notice_kind=kind,
+                    duration_ms=elapsed_ms(start),
+                    outcome=outcome,
+                )
+
     async def send_notice(self, run_id, kind):
         done = self._notice_done_fn(kind)
+        start = monotonic()
+        outcome = "skipped"
         run, operation = self._check_preconditions(run_id, kind)
         if run is None:
             return
-        state, detail = await asyncio.to_thread(self._check_notice_page, copy.deepcopy(run), kind)
-        if state == "unknown":
-            log.warning("%s %s 暂无法核对卡片状态，保留队列待下轮核对：%s", NOTICE_LABELS[kind], run_id, detail)
-            return
-        if state == "closed":
-            self.lifecycle.handle_closed_page(detail)
-            done(run_id)
-            return
-        if state == "stale":
-            done(run_id)
-            return
-        if state != "open":
-            raise NotionError("任务页不可用或路由已变化")
-        message, display_name, discussion_id = self._notice_payload(run, kind, operation)
-        persist = self._make_notice_persist(run_id, kind, operation)
-        post_async = getattr(self.notion, "post_comment_async", None)
-        if post_async is not None:
-            await post_async(run["page_id"], message, operation, persist, discussion_id, display_name=display_name)
-        else:
-            await asyncio.to_thread(
-                self.notion.post_comment, run["page_id"], message, operation, persist, discussion_id,
-                display_name=display_name,
-            )
-        done(run_id)
+        page_id = run["page_id"]
+        with timing_scope(page_id=page_id, run_id=run_id, agent=run.get("agent"), phase="notice"):
+            try:
+                state, detail = await asyncio.to_thread(self._check_notice_page, copy.deepcopy(run), kind)
+                if state == "unknown":
+                    outcome = "deferred"
+                    log.warning("%s %s 暂无法核对卡片状态，保留队列待下轮核对：%s", NOTICE_LABELS[kind], run_id, detail)
+                    return
+                if state == "closed":
+                    outcome = "closed"
+                    self.lifecycle.handle_closed_page(detail)
+                    done(run_id)
+                    return
+                if state == "stale":
+                    outcome = "skipped"
+                    done(run_id)
+                    return
+                if state != "open":
+                    raise NotionError("任务页不可用或路由已变化")
+                message, display_name, discussion_id = self._notice_payload(run, kind, operation)
+                persist = self._make_notice_persist(run_id, kind, operation)
+                post_async = getattr(self.notion, "post_comment_async", None)
+                if post_async is not None:
+                    await post_async(run["page_id"], message, operation, persist, discussion_id, display_name=display_name)
+                else:
+                    await asyncio.to_thread(
+                        self.notion.post_comment, run["page_id"], message, operation, persist, discussion_id,
+                        display_name=display_name,
+                    )
+                done(run_id)
+                outcome = "sent"
+            except Exception:
+                outcome = "error"
+                raise
+            finally:
+                emit_timing(
+                    "delivery_notice",
+                    page_id=page_id,
+                    run_id=run_id,
+                    notice_kind=kind,
+                    duration_ms=elapsed_ms(start),
+                    outcome=outcome,
+                )
 
     async def send_claim_notice(self, run_id):
         await self.send_notice(run_id, "claim")
@@ -691,6 +1178,10 @@ class Delivery:
         for run_id in due:
             try:
                 await self.send_notice(run_id, "claim")
+            except sqlite3.ProgrammingError as error:
+                if "closed database" in str(error).lower():
+                    return
+                self._handle_notice_error(run_id, "claim", error)
             except Exception as error:
                 self._handle_notice_error(run_id, "claim", error)
 
@@ -698,5 +1189,9 @@ class Delivery:
         for run_id in due:
             try:
                 await self.send_notice(run_id, "reply-notice")
+            except sqlite3.ProgrammingError as error:
+                if "closed database" in str(error).lower():
+                    return
+                self._handle_notice_error(run_id, "reply-notice", error)
             except Exception as error:
                 self._handle_notice_error(run_id, "reply-notice", error)

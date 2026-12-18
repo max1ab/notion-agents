@@ -11,12 +11,14 @@ from pathlib import Path
 from .notion import NotionError, value
 from .progress import parse_iso
 from .runners import parse_events, process_alive, process_stamp
+from .timing import timing_scope
 
 log = logging.getLogger(__name__)
 
 CLOSED_STATUSES = frozenset({"完成", "放弃"})
 CLOSED = "任务已关闭（完成或放弃）"
 STOP_GRACE_SECONDS = 10
+RECONCILE_CONCURRENCY = 6
 CARD_OPEN = "open"
 CARD_CLOSED = "closed"
 CARD_UNKNOWN = "unknown"
@@ -393,25 +395,72 @@ class Lifecycle:
             seen[item["target_id"]] = True
         return list(seen)
 
-    async def reconcile_pending_cards(self, *, current_time=None) -> dict[str, PageStatus]:
-        """Check Notion status for all cards with local backlog before running recovery/retries."""
-        now_dt = current_time or self._clock()
-        page_cache: dict[str, PageStatus] = {}
-        cancelled_any = False
-        for page_id in self.pending_page_ids():
-            normalized = page_id.replace("-", "").lower()
-            try:
+    async def inspect_page_async(self, page_id: str, *, page_cache=None, current_time=None) -> PageStatus:
+        """Async version of inspect_page that keeps Notion HTTP I/O off the event loop."""
+        normalized = page_id.replace("-", "").lower()
+        if page_cache is not None and normalized in page_cache:
+            return page_cache[normalized]
+        try:
+            with timing_scope(page_id=page_id, phase="reconcile"):
                 page = await asyncio.to_thread(self.notion.page, page_id)
-            except NotionError as error:
-                log.warning("恢复前核对卡片 %s 状态失败，按未知状态暂停处理：%s", page_id, error)
-                page_cache[normalized] = PageStatus(
-                    CARD_UNKNOWN, error=f"{type(error).__name__}: {error}", notion_error=True
-                )
-                continue
+        except NotionError as error:
+            log.warning("核对卡片 %s 状态失败，按未知状态暂停处理：%s", page_id, error)
+            result = PageStatus(CARD_UNKNOWN, error=f"{type(error).__name__}: {error}", notion_error=True)
+            if page_cache is not None:
+                page_cache[normalized] = result
+            return result
+        result, _ = self._classify_page(page_id, page, current_time=current_time)
+        if page_cache is not None:
+            page_cache[normalized] = result
+        return result
+
+    async def reconcile_pending_cards(
+        self,
+        *,
+        page_ids=None,
+        current_time=None,
+        page_cache: dict[str, PageStatus] | None = None,
+        on_checked=None,
+    ) -> dict[str, PageStatus]:
+        """Check Notion status for pending cards concurrently; invoke on_checked as each finishes."""
+        now_dt = current_time or self._clock()
+        targets = list(self.pending_page_ids() if page_ids is None else page_ids)
+        if page_cache is None:
+            page_cache = {}
+        if not targets:
+            return page_cache
+        cancelled_any = False
+        sem = asyncio.Semaphore(RECONCILE_CONCURRENCY)
+
+        async def check_one(page_id: str):
+            nonlocal cancelled_any
+            normalized = page_id.replace("-", "").lower()
+            if normalized in page_cache:
+                status = page_cache[normalized]
+                if on_checked is not None:
+                    await on_checked(page_id, status)
+                return
+            async with sem:
+                try:
+                    with timing_scope(page_id=page_id, phase="reconcile"):
+                        page = await asyncio.to_thread(self.notion.page, page_id)
+                except NotionError as error:
+                    log.warning("恢复前核对卡片 %s 状态失败，按未知状态暂停处理：%s", page_id, error)
+                    status = PageStatus(
+                        CARD_UNKNOWN, error=f"{type(error).__name__}: {error}", notion_error=True
+                    )
+                    page_cache[normalized] = status
+                    if on_checked is not None:
+                        await on_checked(page_id, status)
+                    return
             status, cancelled = self._classify_page(page_id, page, current_time=now_dt)
             page_cache[normalized] = status
             if cancelled:
                 cancelled_any = True
+            if on_checked is not None:
+                await on_checked(page_id, status)
+
+        await asyncio.gather(*(check_one(page_id) for page_id in targets))
         if cancelled_any:
             await asyncio.sleep(0)
         return page_cache
@@ -422,6 +471,17 @@ class Lifecycle:
             self.continue_stopping(run)
             return True
         status = self.inspect_page(run["page_id"], page_cache=page_cache)
+        return self._apply_reconcile_status(run, status)
+
+    async def reconcile_run_before_recover_async(self, run, *, page_cache=None) -> bool:
+        """Async version of reconcile_run_before_recover keeping HTTP and ps off the event loop."""
+        if run.get("phase") == "stopping":
+            await asyncio.to_thread(self.continue_stopping, run)
+            return True
+        status = await self.inspect_page_async(run["page_id"], page_cache=page_cache)
+        return self._apply_reconcile_status(run, status)
+
+    def _apply_reconcile_status(self, run, status: PageStatus) -> bool:
         if status.state == CARD_CLOSED:
             return True
         if status.state == CARD_UNKNOWN:
@@ -437,6 +497,14 @@ class Lifecycle:
                 self.store.put(run)
             return True
         return False
+
+    async def should_skip_steer_notice_async(self, item, *, page_cache=None) -> bool:
+        if item.get("notice", {}).get("suppressed"):
+            return True
+        return (await self.inspect_page_async(item["page_id"], page_cache=page_cache)).state != CARD_OPEN
+
+    async def should_skip_stats_async(self, item, *, page_cache=None) -> bool:
+        return (await self.inspect_page_async(item["page_id"], page_cache=page_cache)).state != CARD_OPEN
 
     def should_skip_progress(self, run) -> bool:
         return self.is_stop_requested(run["id"]) or self.is_closed(run["page_id"])

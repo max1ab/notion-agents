@@ -7,6 +7,7 @@ import os
 import re
 import signal
 import subprocess
+import time
 from pathlib import Path
 
 from . import agy
@@ -399,11 +400,11 @@ def parse_events(path, agent):
     }
 
 
-async def execute(config, run, store, *, register_turn=None):
+async def execute(config, run, store, *, register_turn=None, on_running=None):
     run_dir = Path(run["run_dir"])
     agent = run["agent"]
     settings = run["agent_settings"]
-    prompt = (run_dir / "prompt.txt").read_text()
+    prompt = await asyncio.to_thread((run_dir / "prompt.txt").read_text)
     images = run.get("images") or []
     if images and not register_turn:
         raise ImageError(image_capability_error(agent, settings, images) or f"{agent} 当前执行路径不支持图片输入")
@@ -466,8 +467,16 @@ async def execute(config, run, store, *, register_turn=None):
             if error.errno in (errno.ENOENT, errno.EACCES, errno.ENOEXEC, errno.ENOTDIR, errno.EISDIR):
                 run["prelaunch_failure"] = "启动 Agent CLI（请检查可执行文件和工作目录）"
             raise
-        run.update(phase="running", pid=proc.pid, process_stamp=process_stamp(proc.pid), command=argv)
+        stamp_task = asyncio.create_task(asyncio.to_thread(process_stamp, proc.pid))
+        try:
+            stamp = await asyncio.shield(stamp_task)
+        except asyncio.CancelledError:
+            cancelled_during_spawn = True
+            stamp = await stamp_task
+        run.update(phase="running", pid=proc.pid, process_stamp=stamp, command=argv)
         store.put(run)
+        if on_running is not None and not cancelled_during_spawn:
+            on_running(time.monotonic())
         async def stop():
             try:
                 os.killpg(proc.pid, signal.SIGTERM)
@@ -500,10 +509,10 @@ async def execute(config, run, store, *, register_turn=None):
             raise
         finally:
             run["exit_code"] = proc.returncode
-            run.update(parse_events(run_dir / "events.jsonl", run["agent"]))
+            run.update(await asyncio.to_thread(parse_events, run_dir / "events.jsonl", run["agent"]))
             last = run_dir / "last-message.txt"
             if run["agent"] == "Codex" and last.exists():
-                last_text = last.read_text()
+                last_text = await asyncio.to_thread(last.read_text)
                 if last_text.strip() or not run.get("answer"):
                     run["answer"] = last_text
             if run.get("error"):
