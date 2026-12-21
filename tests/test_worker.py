@@ -3790,7 +3790,7 @@ sys.exit(1)
         worker = self.worker()
         await worker.scan()
         self.assertEqual(value(self.notion.p, "状态"), "草稿")
-        self.assertIn("类型必须为代码或调研", value(self.notion.p, "运行摘要"))
+        self.assertIn("请选择任务类型", value(self.notion.p, "运行摘要"))
         self.assertEqual(self.calls, 0)
         writes = len(self.notion.writes)
         self.notion.p["properties"]["类型"]["select"]["name"] = "代码"

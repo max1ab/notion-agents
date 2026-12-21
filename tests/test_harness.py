@@ -105,6 +105,24 @@ def first(ctx):
         self.assertTrue(retry["restore_instructions"])
         self.assertEqual((Path(retry["run_dir"]) / "harness-instructions.txt").read_text(), expected)
 
+    async def test_project_example_routes_only_development_to_review(self):
+        example = Path(__file__).resolve().parents[1] / "examples/harness/README.md"
+        self.script.write_text(example.read_text().split("```python", 1)[1].split("```", 1)[0])
+        trust(self.config, self.root)
+        self.notion.p["properties"]["类型"]["select"]["name"] = "写文档"
+        await self.scan(2)
+        direct, = self.store.all()
+        self.assertEqual(direct["snapshot"]["kind"], "写文档")
+        self.assertEqual(direct["actions"], [])
+        self.assertEqual(self.status(), "待我验收")
+
+        self.notion.p["properties"]["类型"]["select"]["name"] = "开发"
+        self.notion.update("page-1", status="待办")
+        self.decisions = ["approved"]
+        await self.scan(3)
+        self.assertEqual([r["agent"] for r in self.store.all()], ["agy", "agy", "Codex"])
+        self.assertEqual(self.status(), "待我验收")
+
     async def test_review_loop(self):
         worktrees = fixtures.WorkerTests.enable_fake_worktrees(self, write_config=False)
         self.project.write_text('[workspace]\nprovider="worktree"')

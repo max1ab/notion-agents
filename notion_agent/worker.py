@@ -700,8 +700,8 @@ class Worker:
         if project.get("machine_id", c.machine_id) != c.machine_id:
             return "项目不属于本机"
         kind = value(page, "类型")
-        if kind not in ("代码", "调研"):
-            return "类型必须为代码或调研"
+        if not isinstance(kind, str) or not kind.strip():
+            return "请选择任务类型"
         try:
             planned = self.plan_workspace(page, project, history=history)
         except ValueError as e:

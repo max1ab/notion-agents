@@ -90,7 +90,7 @@ Write the request and acceptance criteria in the body of a new card. Set the fol
 | 任务 · Title | A short description of the work |
 | 项目 · Project | One linked project |
 | 执行人 · Assignee | `Codex`, `Claude Code`, or `agy` |
-| 类型 · Type | `代码` (code) or `调研` (research) |
+| 类型 · Type | Any nonempty option from the board. Project plugins can route tasks by type. |
 | 状态 · Status | `草稿` (draft) while writing, then `待办` (to do) |
 
 The worker moves the card to `执行中` (in progress) when it claims the task. The full Markdown answer appears in a collapsible entry under `对话记录` (conversation history). Each entry shows the author, time, and turn. Follow-up comments appear in gray. The worker skips its own conversation section when reading the task body.

@@ -13,23 +13,31 @@
 
 ## 自定义流程
 
-把下面的文件放在项目参考目录的 `.notion-agent/harness.py`。首轮执行人要与任务卡一致，后续由插件决定。只处理成功完成且验收 JSON 声明 ready_for_review 的轮次。
+把下面的文件放在项目参考目录的 `.notion-agent/harness.py`。首轮执行人要与任务卡一致，后续由插件决定。完成事件只处理成功完成且验收 JSON 声明 ready_for_review 的轮次。
+
+看板「类型」的选项可以自由添加。插件从 `ctx.issue["kind"]` 读取生效的类型，包含子卡继承的值。下面的项目示例仅对派给 agy 的「开发」任务自动审查，其他任务由指定执行人执行一次。
 
 ```python
 from notion_agent.harness import on
 
 @on("issue.created")
 def develop(ctx):
+    if ctx.issue["kind"] != "开发" or ctx.agent != "agy":
+        return ctx.run(ctx.agent, "按本卡要求执行一次。", direct=True)
     return ctx.run("agy", "完成开发和测试，保留修改供审查。", node="开发")
 
 @on("agy.completed")
 def review(ctx):
+    if ctx.state.get("direct"):
+        return ctx.wait("已完成，等你验收")
     return ctx.run("Codex", f"请进行第 {ctx.round} 轮审查，不修改文件。",
                    system_prompt='正式审查结束时，在验收 JSON 中增加 "review":"approved" 或 "review":"rejected"。',
                    node="审查", round=ctx.round)
 
 @on("Codex.completed")
 def check(ctx):
+    if ctx.state.get("direct"):
+        return ctx.wait("已完成，等你验收")
     decision = ctx.result.verdict.get("review")
     if decision == "approved":
         return ctx.wait("审查通过，等待人工验收", outcome_label="通过", node="等待人工验收")
