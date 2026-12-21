@@ -15,6 +15,8 @@ Assign an issue in Notion to **Codex**, **Claude Code**, or **agy**. A worker on
 
 The worker uses Python 3.11+ and the standard library. It polls the Notion API every 30 seconds by default. Each agent uses its own local CLI, login, and permissions.
 
+The [Notion board skill](skills/notion-board/SKILL.md) shows agents how to find issues, create drafts, dispatch work, and follow up using Notion tools or `ntn`. Link the `skills/notion-board` folder into your agent’s skills directory to use it outside this repository.
+
 ## Quick start
 
 ### 1. Configure the worker
@@ -97,7 +99,7 @@ The worker moves the card to `执行中` (in progress) when it claims the task. 
 - **Needs attention** · `需处理` covers failed runs, unmet criteria, missing input, and detected permission denials from Claude Code or agy.
 - **Back to draft** · A to-do card that fails validation (including a locked or missing prior session for the target agent, or a changed workspace binding) returns to `草稿`. Read `运行摘要` (run summary), fix the issue, and set it to `待办` again. The worker skips cards and project settings being edited, and retries temporary network failures.
 
-Moving a card to `待办` dispatches to the card's **current effective assignee** (including inherited values on sub-items), equivalent to mentioning that agent. No agent is permanently locked as the issue's sole owner: each agent holds its own independent local session on the card. First participation creates a session; moving the card back to `待办` (with the same assignee or after switching assignees) or mentioning the agent reuses that agent's existing session with a new run ID, the latest task body, prior deliveries, and visible comments (including unmentioned supplements), while preserving workspace binding, locked-session protection, terminal-state checks, and per-card serialization.
+Moving a card to `待办` dispatches to the card's **current effective assignee** (including inherited values on sub-items), equivalent to mentioning that agent. No agent is permanently locked as the issue's sole owner: each agent holds its own independent local session on the card. First participation creates a session; moving the card back to `待办` (with the same assignee or after switching assignees) or mentioning the agent reuses that agent's existing session with a new run ID, updated task content, intervening deliveries, and visible comments (including unmentioned supplements), while preserving workspace binding, locked-session protection, terminal-state checks, and per-card serialization.
 
 For manual work, select `None` or a human assignee. You can leave the assignee blank on a card without an inherited value. `None` and human assignees are never auto-dispatched on `待办`, while explicit comment mentions still work. Comment `@` mentions only target the current turn and do not change the card's default assignee. Older boards can use `执行 Agent` for the assignee.
 
@@ -105,7 +107,9 @@ For manual work, select `None` or a human assignee. You can leave the assignee b
 
 Both code and research tasks run directly in the configured directory by default, including directories with uncommitted changes and non-Git projects. The scheduler uses the current checkout unless per-project Git worktrees are enabled. Authorize commits, pushes, and merges explicitly in the current request.
 
-Use the project page body for persistent instructions, up to 64,000 UTF-8 bytes. The worker saves a copy in `project-instructions.txt` for each run. Codex receives developer instructions, Claude Code receives an appended system prompt, and agy receives the instructions before the task text. If the instructions change during a read or fail to load, the worker defers the run. Set `agent_guide_page_id` to include a shared workspace guide such as `Agent.md`, saved as `workspace-guide.txt`.
+Each agent on an issue starts its own session. At session start the worker reads the optional workspace guide (`agent_guide_page_id`), the project page body, and any instructions supplied by the Harness. Together they can contain up to 64,000 UTF-8 bytes. The worker saves them alongside the progress and result protocol in the first run directory. Codex receives developer instructions, Claude Code an appended system prompt, and agy a prefix to its first message.
+
+After the first successful turn, follow-ups resume the same session without resending those instructions. If startup failed after the CLI allocated a session ID, the worker sends the instructions again on recovery. Edits to them affect new sessions. The worker still checks routing and permissions on each run. For a change that must apply immediately, put it in the current assignment.
 
 Enable Notion sub-items on the board to use parent tasks. Run `doctor` to check the detected parent property. For a custom name, set `parent_property` to the property that links a child to its parent.
 
@@ -150,7 +154,7 @@ Type a plain-text mention in a page-level comment or an open discussion on the c
 @agy Compare the updated behavior with the original requirements.
 ```
 
-Post each request as a separate comment for a back-and-forth review. Comment `@` mentions only choose the agent for that turn and do not change the card's default assignee. Each agent independently holds and resumes its own local session on the card—whether triggered by `@` or by setting the card to `待办` after keeping or switching the assignee—and every turn generates a new run ID and updates the status, run summary, and latest run ID. Both follow-up mentions and `待办` runs include the latest task body, project instructions, up to 48,000 characters of prior deliveries, and up to 24,000 characters of visible comments (including unmentioned supplement comments; comment triggers include visible comments through the triggering comment, and the current instruction is preserved in full).
+Post each request as a separate comment for a back-and-forth review. Comment `@` mentions only choose the agent for that turn and do not change the card's default assignee. Each agent independently holds and resumes its own local session on the card—whether triggered by `@` or by setting the card to `待办` after keeping or switching the assignee—and every turn generates a new run ID and updates the status, run summary, and latest run ID. Both follow-up mentions and `待办` runs include changes to the task body or direct parent, up to 48,000 characters of intervening deliveries, and up to 24,000 characters of new or edited visible comments (including unmentioned supplement comments; comment triggers include visible comments through the triggering comment, and the current instruction is preserved in full).
 
 For example: Codex takes the first `待办` turn → you comment `@claude review the changes` (Claude starts its own session while the assignee stays Codex) → moving the card back to `待办` resumes Codex's session → changing the assignee to `Claude Code` and setting `待办` resumes Claude's session → switching back to `Codex` still resumes Codex's session.
 

@@ -117,11 +117,6 @@ def resolve_stage_outcome(run: dict, *, succeeded: bool, action: str | None = No
     verdict = run.get("verdict") if isinstance(run.get("verdict"), dict) else {}
     if verdict.get("task_outcome") != "ready_for_review":
         return "需处理"
-    decision = verdict.get("review")
-    if decision == "approved":
-        return "通过"
-    if decision == "rejected":
-        return "退回"
     if action == "block":
         return "暂停"
     return "完成"
@@ -163,10 +158,6 @@ def _legacy_outcome_for_run(run: dict) -> str:
     verdict = run.get("verdict") if isinstance(run.get("verdict"), dict) else {}
     if verdict.get("task_outcome") != "ready_for_review":
         return "需处理"
-    if verdict.get("review") == "approved":
-        return "通过"
-    if verdict.get("review") == "rejected":
-        return "退回"
     if run.get("target_status") == "需处理":
         return "暂停"
     return "完成"

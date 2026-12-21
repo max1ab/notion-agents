@@ -57,7 +57,7 @@ class LifecycleTests(unittest.IsolatedAsyncioTestCase):
         run.update(
             exit_code=0,
             protocol_success=True,
-            session_id=f"{run['agent'].lower().replace(' ', '-')}-session-{self.calls}",
+            session_id=run.get("resume_session_id") or f"{run['agent'].lower().replace(' ', '-')}-session-{self.calls}",
             answer='结论：通过。\n{"task_outcome":"ready_for_review","tests":"模拟验证通过","limitations":"无"}',
         )
 
@@ -635,6 +635,7 @@ while True:
         self.assertTrue(self.store.triggered("page-1", "post-reopen-new", "Codex"))
         resumed = self.store.latest("page-1")
         self.assertEqual(resumed["resume_session_id"], "codex-kept-sess")
+        self.assertEqual(resumed["session_id"], "codex-kept-sess")
         self.assertEqual(resumed["workspace"], str(wt_dir))
         self.assertEqual((wt_dir / "kept.txt").read_text(), "keep me")
         self.assertEqual(value(self.notion.p, "状态"), "待我验收")

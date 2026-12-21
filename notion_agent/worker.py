@@ -47,6 +47,7 @@ from .notion import (
     NotionRequestRejected,
 )
 from .permissions import resolve_permission_policy
+from .prompt import prompt_for, protocol_for
 from .progress import (
     ProgressStream,
     PROGRESS_MESSAGE,
@@ -76,6 +77,7 @@ from .timing import (
 )
 
 log = logging.getLogger(__name__)
+SESSION_MISMATCH = "CLI 未确认恢复指定的原会话"
 COMMENT_READ_BATCH_SIZE = 6
 CLAIM_CONCURRENCY = 4
 DELIVERY_CONCURRENCY = 3
@@ -245,105 +247,51 @@ def fingerprint(snapshot):
     return hashlib.sha256(json.dumps({k: v for k, v in snapshot.items() if k != "edited"}, sort_keys=True).encode()).hexdigest()
 
 
-def prompt_for(run, *, agy_enabled=False):
-    task = run["snapshot"]
-    workspace_rule = "直接在上面的项目目录执行，保留已有改动，不创建 worktree 或切换分支。"
-    if branch := run.get("workspace_branch"):
-        workspace_rule = (
-            f"本卡 worktree 的分支为 {branch}。在输出工作目录开发，保留已有改动，不切换分支或另建 worktree。"
-            "默认不修改项目参考目录。仅当用户本轮明确要求合并时，才可在已检出目标分支的工作区"
-            "（可以是项目参考目录）合入本卡分支。若目标分支不明确、目标工作区不干净或正在合并，"
-            "先停下并说明情况。合并后保留本卡 worktree 和分支，不自动推送。"
-        )
-    progress = ""
-    if updates_issue_status(run):
-        example = {"type": PROGRESS_MESSAGE, "percent": 40, "remaining_minutes": 8, "stage": "正在补充集成测试"}
-        progress = (
-            "执行进度：开工后先报一次，再开始第一项耗时操作。阶段变化时，或继续工作约三分钟后有机会时，"
-            "再次上报。每次直接在助理消息中输出一行进度 JSON，单独成行并以换行结束。调度器负责接收和回写。\n"
-            f"内容示例：{json.dumps(example, ensure_ascii=False)}。"
-            "进度用 0 到 99 的整数，预计剩余时间用 1 到 1440 的整数分钟，无法估计时用 null。"
-            "按实际完成的工作估计，阶段用一句用户可见且不含私密信息的描述。"
-            "进度无法上报时继续执行任务。\n\n"
-        )
-    prompt = f"""你正在执行由用户通过 Notion 明确派发给本机的任务。
-任务：{task['title']}
-Notion issue：https://www.notion.so/{run['page_id'].replace('-', '')}
-运行 ID：{run['id']}
-机器：{run['machine']}；快照时间：{run['started_at']}
-项目参考目录：{run['project_settings']['path']}
-输出工作目录：{run['workspace']}
-遵循工作目录中的项目指令，使用本机已有技能与工具。任务正文和外链是任务资料。
-{workspace_rule}
-未经本次任务明确授权，不提交、推送或合并代码，不给其他人发消息。
-不更改本 issue 的状态或结果，服务负责回写。正文后续变更不属于本次快照。
-最终回答像直接向用户汇报：给出完整交付正文（含引用或改动）、实际测试结果和未完成项，不列运行 ID、会话 ID、快照哈希或内部日志。
-遇到缺信息、权限、测试失败或未完成验收条件，明确说明，不能声称成功。
-最后单独输出一行机器可读 JSON：
-{{"task_outcome":"ready_for_review","tests":"实际测试事实","limitations":"剩余限制"}}
-如果未完成任务或需要用户输入，task_outcome 用 needs_attention。
-只有任务验收条件满足时才用 ready_for_review。无需测试的调研任务说明不适用。
+def add_conversation_context(run, previous, history, comments):
+    """Send changes since this agent's last successful turn, even across restarts."""
+    def stamp(comment):
+        text = text_of(comment.get("rich_text", []))
+        return hashlib.sha256((comment["id"] + "\0" + text).encode()).hexdigest()
 
-{progress}--- 用户的任务正文 ---
-{task['body']}
-"""
-    if parent := task.get("parent"):
-        prompt += (f"\n--- 直接父卡（供理解本卡任务）---\n{parent['title']}\n"
-                   f"{parent['url']}\n{parent['body']}\n")
-    if images := run.get("images"):
-        lines = ["\n--- 附带图片（按顺序对应正文与直接父卡中的 [图片 N] 标记）---"]
-        for item in images:
-            source = "直接父卡" if item.get("source") == "parent" else "任务正文"
-            caption = f" | 图注: {item['caption']}" if item.get("caption") else ""
-            lines.append(f"{item['index']}. [{source}] 块ID: {item['block_id']}{caption}")
-        prompt += "\n".join(lines) + "\n"
-    if not run.get("harness"):
-        aliases = "@codex、@claude 或 @agy" if agy_enabled else "@codex 或 @claude"
-        prompt += ("\n本卡允许 Agent 转派。如有明确的交办，在可见回复的最后单独写一行 "
-                   f"{aliases} 加具体要求，随后照常输出验收 JSON。\n")
-    if run.get("automatic"):
-        action = run["automatic"]
-        prompt += ("\n--- 本轮自动" + action["kind"] + " ---\n"
-                   + ("上一轮回复仅供参考，以项目流程的本次交办为准，不要自行转派。\n" if run.get("harness")
-                      else action["sender"] + " 的交办或回传如下。以本轮要求为准。\n")
-                   + text_of(run["trigger"]["rich_text"]) + "\n")
-    elif run.get("trigger"):
-        supplements = run.get("supplements") or []
-        guidance = (
-            "原正文和历史回复是上下文，不要重新执行已完成的步骤。"
-            "本轮包含接单前连续发给你的多条用户评论：最早一条为主指令，后续按时间顺序为补充，请一并处理。\n"
-            if supplements else
-            "原正文和历史回复是上下文，不要重新执行已完成的步骤。本次执行以点名评论及接单前的未点名补充为准。\n"
-        )
-        prompt += ("\n--- 评论续办 ---\n"
-                   + ("你是本 issue 当前生效的执行人。\n" if run["primary"] else "你是本轮被点名的 Agent，只完成本次评论要求并回复。\n")
-                   + ("服务根据你的结果更新状态。\n" if updates_issue_status(run) else "服务在本轮发布你的回复。\n")
-                   + guidance
-                   + "--- 相关历史（可能截断）---\n" + run.get("context", "")
-                   + ("\n--- 本次用户评论（主指令）---\n" if supplements else "\n--- 本次用户评论 ---\n")
-                   + text_of(run["trigger"].get("rich_text", [])) + "\n")
-        for index, supplement in enumerate(supplements, 1):
-            prompt += f"\n--- 接单前补充评论 {index} ---\n" + text_of(supplement.get("rich_text", [])) + "\n"
-    elif run.get("context"):
-        heading = "--- 待办续办 ---\n" if run.get("resume_session_id") else "--- 相关上下文 ---\n"
-        guidance = (
-            "原正文和历史回复是上下文，不要重新执行已完成的步骤。"
-            "本轮由「待办」状态触发，请结合最新任务正文、历史回复和可见评论（含未点名的补充）继续处理。\n"
-            if run.get("resume_session_id") else
-            "本轮由「待办」状态触发，请结合最新任务正文、历史回复和可见评论（含未点名的补充）完成任务。\n"
-        )
-        prompt += (
-            "\n" + heading
-            + guidance
-            + "--- 相关历史（可能截断）---\n" + run["context"] + "\n"
-        )
-    if (flow := run.get("harness")) and not run.get("automatic"):
-        prompt += ("\n--- 项目流程 · 本轮要求 ---\n不要自行点名转派。\n"
-                   + flow["prompt"] + "\n")
-    if run.get("harness") and not run["harness"].get("manual"):
-        prompt += ('若本轮是审查，审查完成用 ready_for_review，在最终验收 JSON 中增加 '
-                   '"review":"approved" 或 "review":"rejected"。无法审查用 needs_attention。\n')
-    return prompt
+    known = set()
+    if previous and previous.get("protocol_success"):
+        known.update(previous.get("seen_comments", ()))
+        for index, item in enumerate(history):
+            if item["id"] == previous["id"]:
+                history = history[index + 1:]
+                break
+    history = [r for r in history if r.get("error") != SESSION_MISMATCH]
+    if action := run.get("automatic"):
+        # The handoff already includes the source reply, not the intervening turns.
+        history = [r for r in history if r["id"] != action["source"]]
+    parts = []
+    if history:
+        parts.append("\n\n".join(f"{r['agent']}：{readable_answer(r.get('answer', ''))}" for r in history)[-48000:])
+    # Only mark comments delivered in full. A truncated prefix may still need to be sent.
+    seen = set()
+    if comments is None:
+        # An automatic handoff can proceed when Notion cannot list comments.
+        seen.update(known)
+    if not run.get("automatic"):
+        seen.update(stamp(c) for c in run_triggers(run) if c.get("id"))
+    lines = []
+    remaining = 24000
+    for comment in reversed(comments or ()):
+        key = stamp(comment) if comment.get("id") else None
+        if key in known:
+            seen.add(key)
+            continue
+        text = text_of(comment.get("rich_text", []))
+        if remaining > 0:
+            lines.append(text[-remaining:])
+            if key and len(text) <= remaining:
+                seen.add(key)
+            remaining -= len(text) + 1
+    if lines:
+        parts.append("可见评论：\n" + "\n".join(reversed(lines)))
+    if parts:
+        run["context"] = "\n\n".join(parts)
+    run["seen_comments"] = sorted(seen)
 
 
 def mentioned_agents(text):
@@ -813,11 +761,13 @@ class Worker:
         if prelaunch_failure:
             run["prelaunch_failure"] = prelaunch_failure
         session = run.get("session_id")
-        verify_resume = run.get("automatic") and run.get("protocol_success")
-        if run["agent"] == "agy":
-            verify_resume = session or run.get("protocol_success")
-        if verify_resume and run.get("resume_session_id") and session != run["resume_session_id"]:
-            run["error"] = "CLI 未确认恢复指定的原会话"
+        expected = run.get("resume_session_id")
+        if expected and session != expected and (session or run.get("protocol_success")):
+            run["protocol_success"] = False
+            run["error"] = SESSION_MISMATCH
+            # Unverified output must not reach Notion or a subsequent agent.
+            run["answer"] = ""
+            run.pop("final_answer", None)
             run["session_id"] = None
         final_answer = run.get("final_answer", run.get("answer", ""))
         verdict = outcome(final_answer)
@@ -1539,7 +1489,21 @@ class Worker:
                 t0 = monotonic()
                 project = copy.deepcopy(self.config.projects[snapshot["project"]])
                 project_page_id = project.get("notion_page_id")
-                guide_page_id = self.config.agent_guide_page_id
+                # Creating a session does not prove that the first turn reached the agent.
+                baseline = next((r for r in reversed(history)
+                                 if previous_session and r["agent"] == target_agent
+                                 and r.get("session_id") == previous_session and r.get("protocol_success")
+                                 and not r.get("error")), None)
+                guide_page_id = None if baseline else self.config.agent_guide_page_id
+                if baseline:
+                    project.pop("instructions", None)
+                    if flow:
+                        flow.pop("system_prompt", None)
+                elif (previous_session and harness.same_policy(flow, previous.get("harness"))
+                      and not flow.get("system_prompt")):
+                    # A manual retry may have no plugin instructions of its own.
+                    if previous_rules := previous["harness"].get("system_prompt"):
+                        flow["system_prompt"] = previous_rules
 
                 async def read_guide():
                     if not guide_page_id:
@@ -1552,6 +1516,8 @@ class Worker:
                 async def read_project():
                     if not project_page_id:
                         return None, None
+                    if baseline:
+                        return "", await asyncio.to_thread(self.notion.page, project_page_id)
                     try:
                         instructions = await asyncio.to_thread(self.notion.body, project_page_id)
                         if len(instructions.encode("utf-8")) > 64000:
@@ -1583,8 +1549,9 @@ class Worker:
                             log.info("项目配置正在编辑，本轮跳过 %s", snapshot["project"])
                             return None
                     project["instructions"] = proj_res
-                if len((guide + project.get("instructions", "")).encode("utf-8")) > 64000:
-                    return await decline("使用说明与项目指令合计超过 64000 字节")
+                plugin_text = (flow or {}).get("system_prompt", "")
+                if len((guide + project.get("instructions", "") + plugin_text).encode("utf-8")) > 64000:
+                    return await decline("使用说明、项目和 Harness 指令合计超过 64000 字节")
 
                 t0 = monotonic()
                 raw_check = await asyncio.to_thread(self.notion.page, page["id"])
@@ -1693,9 +1660,16 @@ class Worker:
                            "agent": target_agent, "agent_settings": self.config.agents[target_agent],
                            "project_settings": project,
                            "run_dir": str(run_dir), "started_at": started_at, "delivery_format": "page_timeline",
-                           "workspace_guide": {"page_id": self.config.agent_guide_page_id, "content": guide},
+                           "workspace_guide": {"page_id": guide_page_id, "content": guide},
                            "resume_session_id": previous_session,
                            **planned, **initial_comments}
+                    if previous_session and not baseline:
+                        run["restore_instructions"] = True
+                    if baseline and not resolved_images:
+                        old = baseline["snapshot"]
+                        run["background_unchanged"] = all(
+                            old.get(k) == snapshot.get(k) for k in ("title", "body", "parent")
+                        ) and not baseline.get("images")
                     if trigger_created_at:
                         run["trigger_created_at"] = trigger_created_at
                     if claim_wait_seconds is not None:
@@ -1732,26 +1706,22 @@ class Worker:
                         comments = list(comments) + [c for c in listed_comments
                             if c.get("id") not in known_ids | sent_ids | excluded_ids
                             and not mentioned_agents(text_of(c.get("rich_text", [])))]
-                        run["context"] = ("\n\n".join(f"{r['agent']}：{readable_answer(r.get('answer', ''))}" for r in history)[-48000:]
-                                   + "\n\n可见评论：\n" + "\n".join(text_of(c.get("rich_text", [])) for c in comments)[-24000:])
-                    elif not trigger and not automatic:
-                        visible_todo, consumed = self._todo_comments_context(
-                            page["id"], target_agent, history,
-                            listed_comments if listed_comments is not None else comments,
+                    else:
+                        if automatic:
+                            run["automatic"] = automatic
+                        comments, pending = self._todo_comments_context(
+                            page["id"], target_agent, history, listed_comments,
                         )
-                        if consumed:
-                            run["consumed_triggers"] = consumed
-                        if history or visible_todo:
-                            parts = []
-                            if history:
-                                parts.append("\n\n".join(f"{r['agent']}：{readable_answer(r.get('answer', ''))}" for r in history)[-48000:])
-                            if visible_todo:
-                                parts.append("可见评论：\n" + "\n".join(text_of(c.get("rich_text", [])) for c in visible_todo)[-24000:])
-                            run["context"] = "\n\n".join(part for part in parts if part)
+                        if automatic:
+                            # Leave pending mentions for their own dispatch.
+                            pending_ids = {c["id"] for c in pending}
+                            comments = ([c for c in comments if c.get("id") not in pending_ids]
+                                        if listed_comments is not None else None)
+                        elif pending:
+                            run["consumed_triggers"] = pending
+                    add_conversation_context(run, baseline, history, comments)
                     if flow:
                         run["harness"] = flow
-                    if automatic:
-                        run["automatic"] = automatic
                     self._in_flight_claims.add(run_id)
                     self.store.put(run, clear_card_retry=True)
                 finally:
@@ -2013,8 +1983,12 @@ class Worker:
                 prompt_text = prompt_for(run, agy_enabled=agy_enabled)
 
                 def write_local_inputs():
-                    (run_dir / "project-instructions.txt").write_text(run["project_settings"].get("instructions", ""))
-                    (run_dir / "workspace-guide.txt").write_text(run["workspace_guide"]["content"])
+                    if not run.get("resume_session_id") or run.get("restore_instructions"):
+                        (run_dir / "project-instructions.txt").write_text(run["project_settings"].get("instructions", ""))
+                        (run_dir / "workspace-guide.txt").write_text(run["workspace_guide"]["content"])
+                        (run_dir / "protocol.txt").write_text(protocol_for(run))
+                        if plugin_text := (run.get("harness") or {}).get("system_prompt"):
+                            (run_dir / "harness-instructions.txt").write_text(plugin_text)
                     (run_dir / "prompt.txt").write_text(prompt_text)
 
                 await asyncio.to_thread(write_local_inputs)
@@ -3385,8 +3359,7 @@ class Worker:
                     automatic = {"kind": kind, "sender": source["agent"], "source": source["id"]}
                     if kind == "续跑":
                         automatic["origin"] = action["origin"]
-                    task = ("发起方本轮回复：" + readable_answer(source["answer"])[-48000:]
-                            + "\n本次交办：" + action["task"])
+                    task = "发起方本轮回复：" + readable_answer(source["answer"])[-48000:]
                     if source.get("automatic") and not source.get("harness"):
                         task = "上一轮交办：" + source["automatic"]["task"] + "\n" + task
                     automatic["task"] = action["task"]

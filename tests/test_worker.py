@@ -27,7 +27,7 @@ from notion_agent.notion import (Notion, NotionError, NotionRequestRejected, Com
                                  ExecutionWriteUncertain, PROJECTS_SCHEMA_TTL_SECONDS,
                                  READ_TIMEOUT_SECONDS, WRITE_TIMEOUT_SECONDS,
                                  project_worktree_provider, rich, text_of, value)
-from notion_agent.runners import command, live_command, execute, parse_events, child_environment
+from notion_agent.runners import command, live_command, execute, parse_events, child_environment, task_instructions
 from notion_agent.store import Store, instance_lock
 from notion_agent.worker import (Worker, outcome, readable_answer, mentioned_agents, prompt_for,
                                  scan_retry_delay)
@@ -1037,7 +1037,9 @@ class WorkerTests(unittest.IsolatedAsyncioTestCase):
         try:
             run_dir = Path(run["run_dir"])
             prompt = (run_dir / "prompt.txt").read_text()
-            self.assertIn('"type": "notion_progress"', prompt)
+            self.assertNotIn("notion_progress", prompt)
+            self.assertNotIn("task_outcome", prompt)
+            self.assertIn('"type": "notion_progress"', task_instructions(run_dir))
             self.assertNotIn("progress.json", prompt)
 
             def report(percent, minutes, stage):
@@ -1126,7 +1128,9 @@ class WorkerTests(unittest.IsolatedAsyncioTestCase):
         try:
             path = Path(run["run_dir"])
             prompt = (path / "prompt.txt").read_text()
-            self.assertIn('"type": "notion_progress"', prompt)
+            self.assertNotIn("notion_progress", prompt)
+            self.assertNotIn("task_outcome", prompt)
+            self.assertIn('"type": "notion_progress"', task_instructions(path))
             self.assertNotIn("progress.json", prompt)
             events = path / "events.jsonl"
             with events.open("w") as stream:
@@ -1178,15 +1182,18 @@ assert "NOTION_TOKEN" not in os.environ
 message, = map(json.loads, sys.stdin)
 assert message["event"] == "user"
 prompt = message["message"]["content"]
-for section in ["工作空间使用说明", "本项目指令", "项目指令", "测试任务正文"]:
-    assert section in prompt and all(section not in arg for arg in args)
 sid = "original-agy"
 if "--conversation" in args:
     assert args[args.index("--conversation") + 1] == sid
     assert "本次用户评论" in prompt and "@AGY 继续验证" in prompt
-    assert "初次结果" in prompt
+    assert "调度器协议" not in prompt and "工作空间使用说明" not in prompt
+    assert "notion_progress" not in prompt and "测试任务正文" not in prompt
     answer = "续聊结果"
 else:
+    assert prompt.count("notion_progress") == prompt.count("task_outcome") == 1
+    assert prompt.index("调度器协议") < prompt.index("本次任务与评论") < prompt.rindex("测试任务正文")
+    for section in ["工作空间使用说明", "本项目指令", "项目指令", "测试任务正文"]:
+        assert section in prompt and all(section not in arg for arg in args)
     answer = "初次结果"
 outcome = {"task_outcome": "ready_for_review", "tests": "通过", "limitations": ""}
 print(json.dumps({"event": "init", "conversation_id": sid}))
@@ -2406,7 +2413,7 @@ sys.exit(1)
             self.assertEqual(value(self.notion.p, "状态"), "执行中")
             self.assertEqual(value(self.notion.p, "最近运行 ID"), run["id"])
             self.assertIn("Claude Code", value(self.notion.p, "运行摘要"))
-            self.assertIn("执行进度", prompt_for(run))
+            self.assertIn("执行进度", task_instructions(Path(run["run_dir"])))
             await self.fake_runner(config, run, store)
 
         self.incoming("@claude review 当前改动")
@@ -3014,6 +3021,58 @@ sys.exit(1)
         self.assertEqual([r["page_id"] for r in self.store.all()], ["page-2"])
         self.assertEqual(value(self.notion.p, "状态"), "待办")
 
+    async def test_incomplete_first_turn_recovers_instructions_once(self):
+        self.project_instructions("initial project rules")
+
+        async def interrupted(config, run, store):
+            run.update(exit_code=1, protocol_success=False, session_id="actual-session", answer="")
+
+        await Worker(self.config, self.notion, self.store, interrupted).scan()
+        self.restart()
+        self.incoming("@codex retry")
+        await self.worker().scan()
+        retry = self.store.latest("page-1")
+        self.assertEqual(retry["resume_session_id"], "actual-session")
+        self.assertTrue(retry["restore_instructions"])
+        rules = task_instructions(Path(retry["run_dir"]))
+        self.assertIn("initial project rules", rules)
+        self.assertIn("task_outcome", rules)
+        self.incoming("@codex next", "next")
+        await self.worker().scan()
+        self.assertEqual(task_instructions(Path(self.store.latest("page-1")["run_dir"])), "")
+
+    async def test_wrong_session_does_not_advance_context(self):
+        self.config.agents["agy"] = {"command": "/usr/bin/true", "enabled": True}
+        self.notion.p = page(agent="agy")
+        await self.worker().scan()
+        self.notion.body_text = "updated issue body"
+        self.incoming("additional context", "background")
+        self.incoming("@agy continue")
+
+        async def wrong_session(config, run, store):
+            await self.fake_runner(config, run, store)
+            run["session_id"] = "unrelated"
+            run["answer"] = "wrong session output"
+            run["final_answer"] = "wrong session final"
+
+        await Worker(self.config, self.notion, self.store, wrong_session).scan()
+        failed = self.store.latest("page-1")
+        self.assertFalse(failed["protocol_success"])
+        self.assertIsNone(failed["session_id"])
+        self.assertNotIn("wrong session", failed["timeline_answer"])
+        # History can also contain a mismatch recorded before output was discarded.
+        failed["answer"] = "wrong session history"
+        self.store.put(failed)
+        self.restart()
+        self.incoming("@agy retry", "next")
+        await self.worker().scan()
+        retry = self.store.latest("page-1")
+        self.assertEqual(retry["resume_session_id"], "actual-session")
+        self.assertNotIn("wrong session", prompt_for(retry))
+        self.assertIn("updated issue body", prompt_for(retry))
+        self.assertIn("additional context", prompt_for(retry))
+        self.assertEqual(task_instructions(Path(retry["run_dir"])), "")
+
     async def test_failed_resume_can_retry_original_session(self):
         await self.worker().scan()
         self.incoming("@codex 继续")
@@ -3598,6 +3657,36 @@ sys.exit(1)
         self.assertNotIn("每次修改需要 review", (Path(run["run_dir"]) / "prompt.txt").read_text())
         self.config.projects["demo"]["instructions"] = "later edit"
         self.assertNotEqual(self.store.all()[0]["project_settings"]["instructions"], "later edit")
+
+    async def test_resume_reads_new_comments_and_task_without_reloading_session_rules(self):
+        self.config.agent_guide_page_id = "guide"
+        self.project_instructions("first project rules")
+        self.notion.body_text = "original task"
+        await self.worker().scan()
+        self.restart()
+        note = self.incoming("extra context", "note")
+        self.incoming("@codex continue", "first")
+        with patch.object(self.notion, "body", wraps=self.notion.body) as body:
+            await self.worker().scan()
+            self.assertNotIn(("guide",), [c.args for c in body.call_args_list])
+            self.assertNotIn(("project-page",), [c.args for c in body.call_args_list])
+        resumed = self.store.latest("page-1")
+        self.assertEqual(task_instructions(Path(resumed["run_dir"])), "")
+        self.assertNotIn("original task", prompt_for(resumed))
+        self.assertIn("extra context", prompt_for(resumed))
+        self.incoming("@codex again", "second")
+        await self.worker().scan()
+        prompt = prompt_for(self.store.latest("page-1"))
+        self.assertIn("@codex again", prompt)
+        self.assertNotIn("extra context", prompt)
+        self.assertNotIn("@codex continue", prompt)
+        note["rich_text"] = rich("changed context")
+        self.notion.body_text = "changed task"
+        self.incoming("@codex next", "third")
+        await self.worker().scan()
+        prompt = prompt_for(self.store.latest("page-1"))
+        self.assertIn("changed context", prompt)
+        self.assertIn("changed task", prompt)
 
     async def test_project_body_failure_prevents_claim_and_execution(self):
         self.project_instructions("instructions")

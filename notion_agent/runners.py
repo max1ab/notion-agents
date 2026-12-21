@@ -50,13 +50,20 @@ def process_alive(run):
 
 
 def task_instructions(run_dir):
-    instructions_file = run_dir / "project-instructions.txt"
-    instructions = instructions_file.read_text() if instructions_file.exists() else ""
-    guide_file = run_dir / "workspace-guide.txt"
-    guide = guide_file.read_text() if guide_file.exists() else ""
-    if guide.strip():
-        return "工作空间使用说明：\n" + guide + "\n\n本项目指令：\n" + instructions
-    return instructions
+    parts = []
+    for filename, heading in (
+        ("workspace-guide.txt", "工作空间使用说明"),
+        ("project-instructions.txt", "本项目指令"),
+        ("protocol.txt", "调度器协议"),
+        ("harness-instructions.txt", "项目流程"),
+    ):
+        path = run_dir / filename
+        if path.is_file() and (text := path.read_text()).strip():
+            if filename == "project-instructions.txt" and not parts:
+                parts.append(text)
+            else:
+                parts.append(f"{heading}\n{text}")
+    return "\n\n".join(parts)
 
 
 def disable_memory_args_for(agent_name, settings):
@@ -110,7 +117,7 @@ def codex_app_server_args(args, *, source_label="agents.Codex.args"):
     return server_args
 
 
-def command(agent_name, settings, run_dir, session_id=None, *, disable_memory=False, policy=None):
+def command(agent_name, settings, run_dir, session_id=None, *, disable_memory=False, policy=None, restore_instructions=False):
     effective_policy = policy or resolve_permission_policy(agent_name, settings)
     if agent_name == "agy":
         if disable_memory:
@@ -124,7 +131,7 @@ def command(agent_name, settings, run_dir, session_id=None, *, disable_memory=Fa
     args = [*perm_args, *settings.get("args", [])]
     if disable_memory:
         args.extend(disable_memory_args_for(agent_name, settings))
-    instructions = task_instructions(run_dir)
+    instructions = "" if session_id and not restore_instructions else task_instructions(run_dir)
     if agent_name == "Codex":
         if instructions.strip():
             args.extend(["-c", "developer_instructions=" + json.dumps(instructions, ensure_ascii=False)])
@@ -137,10 +144,11 @@ def command(agent_name, settings, run_dir, session_id=None, *, disable_memory=Fa
     return [settings["command"], "--print", *args, *resume, "--output-format", "stream-json", "--verbose"]
 
 
-def live_command(agent, settings, run_dir, resume, disable_memory, *, policy=None):
+def live_command(agent, settings, run_dir, resume, disable_memory, *, policy=None, restore_instructions=False):
     effective_policy = policy or resolve_permission_policy(agent, settings)
     if agent == "Claude Code":
-        argv = command(agent, settings, run_dir, resume, disable_memory=disable_memory, policy=effective_policy)
+        argv = command(agent, settings, run_dir, resume, disable_memory=disable_memory, policy=effective_policy,
+                       restore_instructions=restore_instructions)
         return [*argv, "--input-format", "stream-json", "--replay-user-messages"]
     if agent == "agy":
         if disable_memory:
@@ -157,7 +165,7 @@ def live_command(agent, settings, run_dir, resume, disable_memory, *, policy=Non
                 extra,
                 source_label="agents.Codex.disable_memory_args",
             ))
-    instructions = task_instructions(run_dir)
+    instructions = "" if resume and not restore_instructions else task_instructions(run_dir)
     if instructions.strip():
         server_args.extend(["-c", "developer_instructions=" + json.dumps(instructions, ensure_ascii=False)])
     return [settings["command"], "app-server", "--listen", "stdio://", *server_args]
@@ -413,16 +421,17 @@ async def execute(config, run, store, *, register_turn=None, on_running=None):
     if not policy:
         policy = resolve_permission_policy(agent, settings, getattr(config, "permissions", None))
         run["permission_policy"] = policy
-    if register_turn and agent == "agy" and (instructions := task_instructions(run_dir)).strip():
-        prompt = instructions + "\n\n--- 本次任务与评论 ---\n" + prompt
-    if not register_turn and agent == "agy":
-        prompt = agy.stdin(prompt, task_instructions(run_dir))
     resume = run.get("resume_session_id")
-    argv = (
-        live_command(agent, settings, run_dir, resume, disable_memory, policy=policy)
-        if register_turn
-        else command(agent, settings, run_dir, resume, disable_memory=disable_memory, policy=policy)
-    )
+    restore_instructions = run.get("restore_instructions", False)
+    if agent == "agy":
+        instructions = "" if resume and not restore_instructions else task_instructions(run_dir)
+        if not register_turn:
+            prompt = agy.stdin(prompt, instructions)
+        elif instructions:
+            prompt = instructions + "\n\n--- 本次任务与评论 ---\n" + prompt
+    build_command = live_command if register_turn else command
+    argv = build_command(agent, settings, run_dir, resume, disable_memory=disable_memory,
+                         policy=policy, restore_instructions=restore_instructions)
     if agent == "Codex":
         stale_last = run_dir / "last-message.txt"
         if stale_last.exists():

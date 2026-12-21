@@ -1027,7 +1027,7 @@ sys.exit(0)
             run.update(
                 exit_code=0,
                 protocol_success=False,
-                session_id="claude-fail-sess",
+                session_id=run.get("resume_session_id") or "claude-fail-sess",
                 answer="已完成前半段核对，准备调用模型复核。",
                 error_events=[{"code": "model_not_found"}],
             )

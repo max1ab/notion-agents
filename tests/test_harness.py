@@ -1,7 +1,9 @@
 import json
+from pathlib import Path
 import unittest
 
 from notion_agent.harness_runtime import trust
+from notion_agent.prompt import protocol_for
 from notion_agent.notion import Notion, project_harness, rich, value
 from notion_agent.worker import Worker, prompt_for
 from tests import test_worker as fixtures
@@ -40,6 +42,69 @@ class HarnessTests(unittest.IsolatedAsyncioTestCase):
     def status(self):
         return value(self.notion.p, "状态")
 
+    async def test_three_agent_handoff_preserves_intermediate_reply_and_comment_cursor(self):
+        self.config.agents["Claude Code"]["command"] = "/usr/bin/true"
+        self.script.write_text(r"""from notion_agent.harness import on
+@on("agy.completed")
+def first(ctx):
+    return ctx.run("Codex", "second") if ctx.round == 1 else ctx.wait("done")
+@on("Codex.completed")
+def second(ctx):
+    assert not hasattr(ctx.result, "approved")
+    return ctx.run("Claude Code", "third")
+@on("Claude Code.completed")
+def third(ctx):
+    return ctx.run("agy", "fourth", outcome_label="  已核对  \n  数据 ")
+""")
+        trust(self.config, self.root)
+        self.decisions = ["approved"]
+        self.incoming("earlier note", "earlier")
+        await self.scan(2)
+        self.restart()
+        self.incoming("later note", "later")
+        await self.scan(2)
+        runs = self.store.all()
+        self.assertEqual(runs[1]["harness"]["stage_outcome"], "完成")
+        self.assertEqual(runs[2]["harness"]["stage_outcome"], "已核对 数据")
+        prompt = self.prompts[3]
+        self.assertEqual(prompt.count("本轮反馈 Codex"), 1)
+        self.assertEqual(prompt.count("本轮反馈 Claude Code"), 1)
+        self.assertNotIn("earlier note", prompt)
+        self.assertIn("later note", prompt)
+        self.incoming("@agy continue")
+        await self.scan()
+        self.assertNotIn("earlier note", self.prompts[-1])
+        self.assertNotIn("later note", self.prompts[-1])
+
+    async def test_manual_retry_restores_failed_first_turn_plugin_instructions(self):
+        await self.check_retry_rules("", "session rules")
+
+    async def test_manual_retry_prefers_explicit_plugin_instructions(self):
+        await self.check_retry_rules("retry rules", "retry rules")
+
+    async def check_retry_rules(self, retry_rules, expected):
+        self.script.write_text(f"""from notion_agent.harness import on
+@on("comment.received")
+def retry(ctx):
+    return ctx.manual(system_prompt={retry_rules!r})
+
+@on("issue.created")
+def first(ctx):
+    return ctx.run("agy", "start", system_prompt="session rules")
+""")
+        trust(self.config, self.root)
+
+        async def interrupted(config, run, store):
+            run.update(exit_code=1, protocol_success=False, session_id="session-agy", answer="")
+
+        await Worker(self.config, self.notion, self.store, interrupted).scan()
+        self.restart()
+        self.incoming("@agy retry")
+        await self.scan()
+        retry = self.store.latest("page-1")
+        self.assertTrue(retry["restore_instructions"])
+        self.assertEqual((Path(retry["run_dir"]) / "harness-instructions.txt").read_text(), expected)
+
     async def test_review_loop(self):
         worktrees = fixtures.WorkerTests.enable_fake_worktrees(self, write_config=False)
         self.project.write_text('[workspace]\nprovider="worktree"')
@@ -54,6 +119,20 @@ class HarnessTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(worktrees), 1)
         self.assertEqual({r["workspace"] for r in runs}, set(worktrees))
         self.assertIn("阶段完成", runs[0]["timeline_meta"])
+        for run, prompt in zip(runs, self.prompts):
+            self.assertNotIn("task_outcome", prompt)
+            self.assertNotIn('"review"', protocol_for(run))
+            folder = Path(run["run_dir"])
+            if run.get("resume_session_id"):
+                self.assertFalse((folder / "protocol.txt").exists())
+                self.assertFalse((folder / "harness-instructions.txt").exists())
+            else:
+                self.assertIn('"review":"approved"', (folder / "harness-instructions.txt").read_text())
+            self.assertNotIn('"review":"approved"', prompt)
+            if run.get("automatic"):
+                assignment = run["automatic"]["task"]
+                self.assertEqual(prompt.count(assignment), 1)
+                self.assertLess(prompt.index(assignment), prompt.index("发起方本轮回复"))
         self.assertIn("本轮反馈 Codex", self.prompts[2])
         self.assertNotIn("本卡允许 Agent 转派", self.prompts[0])
         self.assertEqual(self.status(), "待我验收")
@@ -146,6 +225,41 @@ class HarnessTests(unittest.IsolatedAsyncioTestCase):
         self.incoming("@codex 通过", bot=True)
         await self.scan(3)
         self.assertNotIn("完成实现与验证", "".join(self.prompts))
+
+    async def test_custom_session_rules_follow_target_agent_and_survive_restart(self):
+        self.script.write_text("""from notion_agent.harness import on
+
+@on("issue.created")
+def start(ctx):
+    return ctx.run("agy", "first task", system_prompt="author rules")
+
+@on("agy.completed")
+def handoff(ctx):
+    assert "system_prompt" not in ctx.state
+    return ctx.run("Codex", "check it", system_prompt="independent rules")
+
+@on("Codex.completed")
+def done(ctx):
+    return ctx.wait("ok")
+
+@on("comment.received")
+def retry(ctx):
+    return ctx.manual(system_prompt="new rules")
+""")
+        trust(self.config, self.root)
+        await self.scan()
+        self.restart()
+        await self.scan()
+        self.incoming("@agy continue")
+        await self.scan()
+        first, second, third = self.store.all()
+        for run, rules in ((first, "author rules"), (second, "independent rules")):
+            directory = Path(run["run_dir"])
+            self.assertEqual((directory / "harness-instructions.txt").read_text(), rules)
+            self.assertNotIn(rules, (directory / "prompt.txt").read_text())
+        self.assertEqual(third["resume_session_id"], first["session_id"])
+        self.assertFalse((Path(third["run_dir"]) / "harness-instructions.txt").exists())
+        self.assertNotIn("new rules", prompt_for(third))
 
     async def test_custom_overrides_builtin_and_requires_trust(self):
         self.script.write_text('''from notion_agent.harness import on

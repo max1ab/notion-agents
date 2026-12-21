@@ -81,6 +81,8 @@ def invoke(code, event):
         raise ValueError("Harness 执行失败、超时或返回无效 JSON") from exc
     if not isinstance(result, dict):
         raise ValueError("Harness 必须返回一个动作")
+    if not isinstance(result.get("system_prompt", ""), str):
+        raise ValueError("Harness system_prompt 必须是字符串")
     return result
 
 
@@ -98,6 +100,7 @@ def prepare(config, root, agent, previous, *, automatic, issue, trigger, notion)
         if not same_policy(spec, prior):
             raise ValueError("Harness 已变更，请人工重新派单")
         return {**spec, "state": prior["next"], "prompt": automatic["task"],
+                "system_prompt": prior.get("next_system_prompt", ""),
                 "step": prior["step"] + 1, "counts": prior["counts"],
                 "current_stage": resolve_next_run_stage(prior, agent=agent)}
     if not spec:
@@ -120,6 +123,7 @@ def prepare(config, root, agent, previous, *, automatic, issue, trigger, notion)
     manual = result["action"] == "manual"
     current_stage = resolve_manual_stage(result, agent=agent) if manual else resolve_run_stage(result, agent=agent)
     flow = {**spec, "state": result["state"], "prompt": result["prompt"], "step": 0,
+            "system_prompt": result.get("system_prompt", ""),
             "counts": {}, "manual": manual, "current_stage": current_stage}
     if manual and same_policy(spec, prior):
         if preserved_wait := resume_wait_stage(prior):
@@ -169,6 +173,7 @@ def complete(config, run, reply, *, succeeded):
                 raise ValueError("Harness 派单需要有效的 agent 和 prompt")
             if flow["step"] >= 20:
                 raise ValueError("Harness 已达连续派单上限")
+            flow["next_system_prompt"] = result.get("system_prompt", "")
             run["actions"] = [{"kind": "派单", "agent": next_agent, "task": prompt}]
             run["target_status"] = "执行中"
             next_stage = resolve_run_stage(result, agent=next_agent)
@@ -182,7 +187,9 @@ def complete(config, run, reply, *, succeeded):
         flow["next"] = state
         flow["next_action"] = action
         flow["next_stage"] = next_stage
-        flow["stage_outcome"] = resolve_stage_outcome(run, succeeded=succeeded, action=action)
+        label = result.get("outcome_label")
+        flow["stage_outcome"] = (" ".join(label.split())[:80] if isinstance(label, str) and label.strip()
+                                 else resolve_stage_outcome(run, succeeded=succeeded, action=action))
         run["harness_summary"] = summary[:200]
     except ValueError as exc:
         run["target_status"] = "需处理"

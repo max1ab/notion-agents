@@ -23,26 +23,21 @@ class Context:
         self.comment = data.get("comment")
         self.human = data.get("human", False)
         self.round = data["round"]
-        verdict = data.get("verdict", {})
-        decision = verdict.get("review")
-        self.result = SimpleNamespace(
-            approved=True if decision == "approved" else False if decision == "rejected" else None,
-            reply=data.get("reply", ""), verdict=verdict,
-        )
+        self.result = SimpleNamespace(reply=data.get("reply", ""), verdict=data.get("verdict", {}))
 
-    def run(self, agent, prompt, *, summary=None, **state):
-        return dict(action="run", agent=agent, prompt=prompt, state=state,
-                    summary=summary or f"等待 {agent} 执行")
+    def run(self, agent, prompt, *, summary=None, system_prompt="", outcome_label=None, **state):
+        return dict(action="run", agent=agent, prompt=prompt, state=state, system_prompt=system_prompt,
+                    outcome_label=outcome_label, summary=summary or f"等待 {agent} 执行")
 
-    def manual(self):
-        return dict(action="manual", agent=self.agent, state=self.state,
+    def manual(self, *, system_prompt=""):
+        return dict(action="manual", agent=self.agent, state=self.state, system_prompt=system_prompt,
                     prompt="只处理用户本次评论，不自动流转。")
 
-    def wait(self, summary, **state):
-        return dict(action="wait", summary=summary, state=state)
+    def wait(self, summary, *, outcome_label=None, **state):
+        return dict(action="wait", summary=summary, state=state, outcome_label=outcome_label)
 
-    def block(self, summary, **state):
-        return dict(action="block", summary=summary, state=state)
+    def block(self, summary, *, outcome_label=None, **state):
+        return dict(action="block", summary=summary, state=state, outcome_label=outcome_label)
 
 
 def _decide(data):
