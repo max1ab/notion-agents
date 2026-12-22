@@ -300,7 +300,7 @@ def mentioned_agents(text):
     return list(dict.fromkeys(AGENT_ALIASES[re.sub(r"[ \t]+", " ", n.lower())] for n in names))
 
 
-def outcome(answer):
+def parse_outcome(answer):
     for line in reversed(answer.strip().splitlines()):
         try:
             result = json.loads(line)
@@ -310,7 +310,15 @@ def outcome(answer):
                 return result
         except (ValueError, AttributeError):
             continue
+    return None
+
+
+def missing_outcome():
     return {"task_outcome": "needs_attention", "tests": "未收到结构化验收声明", "limitations": "请人工核对输出"}
+
+
+def outcome(answer):
+    return parse_outcome(answer) or missing_outcome()
 
 
 def readable_answer(answer):
@@ -773,7 +781,7 @@ class Worker:
             run["session_id"] = None
             run.pop("session_file", None)
         final_answer = run.get("final_answer", run.get("answer", ""))
-        verdict = outcome(final_answer)
+        verdict = parse_outcome(final_answer)
         run["verdict"] = verdict
         final_reply = readable_answer(final_answer)
         readable_full = readable_answer(run.get("answer", "")) if "final_answer" in run else final_reply
@@ -802,8 +810,9 @@ class Worker:
             and run.get("protocol_success")
             and not run.get("error")
         )
-        run["target_status"] = "待我验收" if succeeded and verdict["task_outcome"] == "ready_for_review" else "需处理"
         harness.complete(self.config, run, final_reply, succeeded=succeeded)
+        if verdict is None:
+            run["verdict"] = verdict = missing_outcome()
         run.setdefault("ended_at", now())
         report = (f"运行：{run['id']}\n机器：{run['machine']}\nAgent：{run['agent']}\n"
                   f"会话：{run.get('session_id', '未知')}\n工作目录：{run.get('workspace', '未创建')}\n"

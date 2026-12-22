@@ -634,7 +634,7 @@ def classify_run_failure(
         protocol_succeeded
         and progress_seen
         and reply_empty
-        and verdict.get("task_outcome") != "ready_for_review"
+        and not verdict
     )
     if protocol_succeeded and not is_progress_only_success:
         return None

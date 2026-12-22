@@ -32,6 +32,8 @@ class HarnessTests(unittest.IsolatedAsyncioTestCase):
         verdict = dict(task_outcome=self.outcome, tests="ok", limitations="")
         if run["agent"] == "Codex" and self.decisions:
             verdict["review"] = self.decisions.pop(0)
+            if verdict["review"] == "rejected":
+                verdict.update(task_outcome="needs_attention", limitations="存在阻塞问题")
         run.update(exit_code=0, protocol_success=True, session_id="session-" + run["agent"],
                    answer="本轮反馈 " + run["agent"] + "\n@claude 不应转派\n" + json.dumps(verdict))
 
@@ -151,6 +153,9 @@ def first(ctx):
                 assignment = run["automatic"]["task"]
                 self.assertEqual(prompt.count(assignment), 1)
                 self.assertLess(prompt.index(assignment), prompt.index("发起方本轮回复"))
+        self.assertEqual(runs[1]["verdict"]["task_outcome"], "needs_attention")
+        self.assertEqual(runs[1]["target_status"], "执行中")
+        self.assertEqual(runs[1]["harness"]["stage_outcome"], "退回")
         self.assertIn("本轮反馈 Codex", self.prompts[2])
         self.assertNotIn("本卡允许 Agent 转派", self.prompts[0])
         self.assertEqual(self.status(), "待我验收")
@@ -165,6 +170,68 @@ def first(ctx):
         await self.scan(7)
         self.assertEqual(self.status(), "需处理")
         self.assertEqual(len(self.prompts), 6)
+        self.assertEqual(self.store.all()[-1]["harness"]["next_action"], "block")
+        self.assertIn("已审查 3 轮", value(self.notion.p, "运行摘要"))
+
+    async def test_review_needs_human_decision(self):
+        await self.scan()
+        self.outcome = "needs_attention"
+        await self.scan(2)
+        self.assertEqual(len(self.prompts), 2)
+        self.assertEqual(self.status(), "需处理")
+        self.assertEqual(self.store.all()[-1]["harness"]["next_action"], "block")
+        self.assertIn("审查需要人工确认", value(self.notion.p, "运行摘要"))
+
+    async def test_custom_wait_overrides_attention_and_manual_stays_single(self):
+        self.script.write_text('''from notion_agent.harness import on
+@on("agy.completed")
+def finish(ctx):
+    assert ctx.result.verdict == dict(task_outcome="needs_attention", tests="ok", limitations="", extra=[1])
+    return ctx.wait("人工验收")
+''')
+        trust(self.config, self.root)
+
+        async def result(config, run, store):
+            verdict = dict(task_outcome="needs_attention", tests="ok", limitations="", extra=[1])
+            run.update(exit_code=0, protocol_success=True, session_id="session-agy",
+                       answer=json.dumps(dict(type="notion_progress", percent=50, stage="处理中")) + "\n" + json.dumps(verdict))
+
+        await Worker(self.config, self.notion, self.store, result).scan()
+        self.assertEqual(self.status(), "待我验收")
+        self.assertEqual(self.store.all()[0]["harness"]["next_action"], "wait")
+        self.incoming("@agy 再确认")
+        self.outcome = "needs_attention"
+        await self.scan(2)
+        self.assertEqual(len(self.store.all()), 2)
+        manual = self.store.all()[-1]
+        self.assertEqual(manual["target_status"], "需处理")
+        self.assertEqual(manual["harness"]["next_action"], "needs_attention")
+
+    async def test_invalid_or_failed_runs_never_reach_completion_handler(self):
+        self.script.write_text('''from notion_agent.harness import on
+@on("agy.completed")
+def unsafe(ctx):
+    return ctx.run("Codex", "不应执行")
+''')
+        trust(self.config, self.root)
+        for index, changes in enumerate((
+            dict(exit_code=1), dict(protocol_success=False), dict(error="执行超时，进程组已停止"),
+            dict(resume_session_id="other-session"), dict(answer="缺少验收声明"),
+            dict(answer='{"task_outcome":"needs_attention","tests":"","limitations":""}'),
+        )):
+            with self.subTest(changes=changes):
+                self.notion.p = fixtures.page(agent="agy")
+                self.notion.p["id"] = f"invalid-{index}"
+
+                async def broken(config, run, store):
+                    await self.runner(config, run, store)
+                    run.update(changes)
+
+                await Worker(self.config, self.notion, self.store, broken).scan()
+                run = self.store.latest(self.notion.p["id"])
+                self.assertEqual(run["actions"], [])
+                self.assertEqual(run["harness"]["counts"], {})
+                self.assertEqual(self.status(), "需处理")
 
     async def test_missing_verdict(self):
         await self.scan(3)
@@ -313,11 +380,38 @@ def done(ctx):
         self.assertEqual(self.store.all()[0]["actions"], [])
         self.assertEqual(self.status(), "待我验收")
 
+    async def test_single_requires_valid_verdict_before_delegation(self):
+        self.project_settings.pop("harness")
+        for index, declaration in enumerate((
+            "",
+            '{"task_outcome":"ready_for_review","tests":"","limitations":""}',
+            '{"task_outcome":"needs_attention","tests":"通过"}',
+        )):
+            with self.subTest(declaration=declaration):
+                self.notion.p = fixtures.page(agent="agy")
+                self.notion.p["id"] = f"single-{index}"
+
+                async def unverified(config, run, store):
+                    run.update(exit_code=0, protocol_success=True, session_id="session-agy",
+                               answer="本轮反馈\n@codex 请审查\n" + declaration)
+
+                await Worker(self.config, self.notion, self.store, unverified).scan()
+                self.assertEqual(self.status(), "需处理")
+                await self.scan()
+                runs = self.store.history(self.notion.p["id"])
+                self.assertEqual(runs[0]["actions"], [])
+                self.assertEqual(len(runs), 1)
+                self.assertEqual(self.status(), "需处理")
+
     async def test_single_preserves_delegation(self):
         self.project_settings["harness"] = "single"
-        await self.scan()
+        self.config.agents["Claude Code"]["command"] = "/usr/bin/true"
+        await self.scan(2)
         self.assertIn("本卡允许 Agent 转派", self.prompts[0])
-        self.assertEqual(self.store.all()[0]["actions"][0]["agent"], "Claude Code")
+        first, second = self.store.all()
+        self.assertEqual(first["actions"][0]["agent"], "Claude Code")
+        self.assertEqual(second["agent"], "Claude Code")
+        self.assertEqual(self.status(), "待我验收")
 
     def test_notion_selection(self):
         self.assertIsNone(project_harness({}))

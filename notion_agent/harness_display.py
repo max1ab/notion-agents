@@ -115,6 +115,8 @@ def resolve_stage_outcome(run: dict, *, succeeded: bool, action: str | None = No
     if not succeeded:
         return "失败"
     verdict = run.get("verdict") if isinstance(run.get("verdict"), dict) else {}
+    if action in ("run", "wait"):
+        return "完成"
     if verdict.get("task_outcome") != "ready_for_review":
         return "需处理"
     if action == "block":
@@ -185,7 +187,8 @@ def delivery_flow_stage(run: dict) -> str | None:
     if next_action == "failed":
         current = format_stage(_current_stage_for_run(run))
         return f"{current}（失败）" if current else DEFAULT_BLOCK_NODE
-    if next_action == "needs_attention":
+    if next_action == "needs_attention" or (next_action == "block" and flow.get("stage_outcome") == "需处理"
+                                           and flow.get("next_stage") == make_stage(DEFAULT_BLOCK_NODE)):
         current = format_stage(_current_stage_for_run(run))
         return f"{current}（需处理）" if current else DEFAULT_BLOCK_NODE
     if isinstance(flow.get("next_stage"), dict):

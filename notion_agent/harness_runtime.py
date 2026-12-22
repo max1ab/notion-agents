@@ -133,19 +133,24 @@ def prepare(config, root, agent, previous, *, automatic, issue, trigger, notion)
 
 def complete(config, run, reply, *, succeeded):
     flow = run.get("harness")
+    verdict = run["verdict"]
+    valid = succeeded and verdict is not None
     if not flow:
+        run["target_status"] = "待我验收" if valid and verdict["task_outcome"] == "ready_for_review" else "需处理"
         if run.get("delivery_format") in ("conversation", "page_timeline"):
-            run["actions"] = delegation_request(run, reply) if succeeded else []
+            run["actions"] = delegation_request(run, reply) if valid else []
         return
     run["actions"] = []
     active = is_active_harness(flow)
-    if run["target_status"] != "待我验收":
+    if not valid or (flow.get("manual") and verdict["task_outcome"] != "ready_for_review"):
+        run["target_status"] = "需处理"
         if active:
             flow["stage_outcome"] = resolve_stage_outcome(run, succeeded=succeeded)
             flow["next_action"] = "failed" if not succeeded else "needs_attention"
             flow["next_stage"] = make_stage(DEFAULT_BLOCK_NODE)
         return
     if flow.get("manual"):
+        run["target_status"] = "待我验收"
         flow["next"] = flow["state"]
         if active:
             flow["stage_outcome"] = resolve_stage_outcome(run, succeeded=succeeded, action="manual")
@@ -181,6 +186,7 @@ def complete(config, run, reply, *, succeeded):
             run["target_status"] = "需处理"
             next_stage = resolve_block_stage(result)
         elif action == "wait":
+            run["target_status"] = "待我验收"
             next_stage = resolve_wait_stage(result)
         else:
             raise ValueError("Harness 未返回 run、wait 或 block")

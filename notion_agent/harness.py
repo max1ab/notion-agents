@@ -50,4 +50,6 @@ def _decide(data):
         return ctx.run(ctx.agent, "按任务要求执行。")
     if event == "comment.received":
         return ctx.manual()
+    if ctx.result.verdict.get("task_outcome") == "needs_attention":
+        return ctx.block("本轮需要人工确认")
     return ctx.wait("已完成，等你验收")

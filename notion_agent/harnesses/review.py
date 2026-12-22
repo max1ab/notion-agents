@@ -19,6 +19,8 @@ def comment(ctx):
 
 @on("agy.completed")
 def review(ctx):
+    if ctx.result.verdict["task_outcome"] == "needs_attention":
+        return ctx.block("开发或修复需要人工确认", node="等待人工处理")
     return ctx.run("Codex", f"请进行第 {ctx.round} 轮正式审查，给出通过或退回的结论。",
                    system_prompt=INSTRUCTIONS, summary=f"等待 Codex 第 {ctx.round} 轮审查",
                    node="审查", round=ctx.round)
@@ -27,6 +29,8 @@ def review(ctx):
 @on("Codex.completed")
 def check(ctx):
     decision = ctx.result.verdict.get("review")
+    if decision != "rejected" and ctx.result.verdict["task_outcome"] == "needs_attention":
+        return ctx.block("审查需要人工确认", node="等待人工处理")
     if decision not in ("approved", "rejected"):
         return ctx.block("审查结论缺失或无效，请人工确认", node="等待人工处理")
     if decision == "approved":

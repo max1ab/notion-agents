@@ -17,6 +17,8 @@ def confirm(ctx):
 
 @on("Codex.completed")
 def verify(ctx):
+    if ctx.result.verdict["task_outcome"] == "needs_attention":
+        return ctx.block("开发需要人工确认")
     if ctx.state.get("stage") == "implement":
         return ctx.run("agy", "按实现和验证结果同步文档，不提交、合并或推送。",
                        summary="验证完成，等待 agy 更新文档", node="更新文档")
@@ -25,4 +27,6 @@ def verify(ctx):
 
 @on("agy.completed")
 def docs(ctx):
+    if ctx.result.verdict["task_outcome"] == "needs_attention":
+        return ctx.block("文档更新需要人工确认")
     return ctx.wait("文档已更新，等你验收", node="等待人工验收")

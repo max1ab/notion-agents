@@ -5,7 +5,7 @@
 | 选项 | 执行人 | 行为 |
 | --- | --- | --- |
 | 关闭 | 任一 Agent | 只执行收到的任务和评论，不发起下一轮，也不加载项目脚本 |
-| [single](../../notion_agent/harnesses/single.py)（默认） | 任一 Agent | 保留回复末行 @ 转派 |
+| [single](../../notion_agent/harnesses/single.py)（默认） | 任一 Agent | 仅在执行正常且验收声明有效时，按可见回复末行 @ 转派 |
 | [review](../../notion_agent/harnesses/review.py) | agy | 开发后由 Codex 审查，退回原会话修复，最多审查三轮 |
 | [scaffold](../../notion_agent/harnesses/scaffold.py) | Codex | 搭框架后等你单独评论 `@codex 通过`，再实现、验证，由 agy 同步文档 |
 
@@ -13,7 +13,7 @@
 
 ## 自定义流程
 
-把下面的文件放在项目参考目录的 `.notion-agent/harness.py`。首轮执行人要与任务卡一致，后续由插件决定。完成事件只处理成功完成且验收 JSON 声明 ready_for_review 的轮次。
+把下面的文件放在项目参考目录的 `.notion-agent/harness.py`。首轮执行人要与任务卡一致。自动流程中，只要 Agent 正常执行并返回有效的验收声明，插件就会收到完成事件。即使返回 `needs_attention`，插件也可以根据结果决定继续执行或暂停。
 
 看板「类型」的选项可以自由添加。插件从 `ctx.issue["kind"]` 读取生效的类型，包含子卡继承的值。下面的项目示例仅对派给 agy 的「开发」任务自动审查，其他任务由指定执行人执行一次。
 
@@ -28,6 +28,8 @@ def develop(ctx):
 
 @on("agy.completed")
 def review(ctx):
+    if ctx.result.verdict["task_outcome"] == "needs_attention":
+        return ctx.block("请人工确认")
     if ctx.state.get("direct"):
         return ctx.wait("已完成，等你验收")
     return ctx.run("Codex", f"请进行第 {ctx.round} 轮审查，不修改文件。",
@@ -36,9 +38,11 @@ def review(ctx):
 
 @on("Codex.completed")
 def check(ctx):
+    decision = ctx.result.verdict.get("review")
+    if ctx.result.verdict["task_outcome"] == "needs_attention" and (ctx.state.get("direct") or decision != "rejected"):
+        return ctx.block("请人工确认")
     if ctx.state.get("direct"):
         return ctx.wait("已完成，等你验收")
-    decision = ctx.result.verdict.get("review")
     if decision == "approved":
         return ctx.wait("审查通过，等待人工验收", outcome_label="通过", node="等待人工验收")
     if decision != "rejected":
@@ -60,7 +64,7 @@ python3 -m notion_agent trust-harness /absolute/path/to/project
 
 - `issue.created` 在「待办」接单时触发，包括重新设置待办。未定义时由当前执行人按任务正文执行。
 - `comment.received` 处理新接单的点名评论，提供 `ctx.comment` 和 `ctx.human`（按评论作者类型判断）。默认 `ctx.manual()` 只回复本轮，不启动自动流程。直接进入活跃会话的 steer 不产生新事件。
-- `agy.completed`、`Codex.completed`、`Claude Code.completed`、`pi.completed` 按实际执行人触发。未定义时默认等待验收。`ctx.round` 是本次流程中该 Agent 的完成次数。`ctx.result` 提供回复末尾 48000 字符 `reply` 和验收 JSON `verdict`。插件自行解释业务字段。
+- `agy.completed`、`Codex.completed`、`Claude Code.completed`、`pi.completed` 按实际执行人触发。单次执行（`ctx.manual()`）不触发完成事件。执行异常、超时、会话错配、声明缺失或无效时暂停，不触发完成事件。未定义处理函数时，`ready_for_review` 默认等待验收，`needs_attention` 默认暂停。`ctx.round` 是本次流程中该 Agent 的完成次数。`ctx.result` 提供回复末尾 48000 字符 `reply` 和验收 JSON `verdict`。插件自行解释业务字段。
 - `ctx.run(agent, prompt, *, summary=None, system_prompt="", outcome_label=None, **state)` 在接单时设置本轮要求，在完成时派发下一轮。`ctx.wait(summary, *, outcome_label=None, **state)` 等待人工验收，`ctx.block(summary, *, outcome_label=None, **state)` 暂停流程。完成事件可用 `outcome_label` 指定本轮历史标签，默认由执行结果决定。所有额外关键字（包括 `node`、`round`、`stage`）均原样保存在 `ctx.state`。展示层按 `node`（缺省回退 `stage`）和正整数 `round` 渲染当前阶段，非字符串 `node` 或非正整数 `round` 会静默忽略而不影响流程执行。任务快照在 `ctx.issue`。
 
 ## 交接消息与输出协议
@@ -69,7 +73,7 @@ python3 -m notion_agent trust-harness /absolute/path/to/project
 
 首轮运行目录中的 `workspace-guide.txt`、`project-instructions.txt`、`protocol.txt` 和可选的 `harness-instructions.txt` 保存会话指令。Codex 和 Claude Code 使用各自的指令通道，agy 将指令放在首条消息开头，pi 通过 `--append-system-prompt` 文件传入（且续聊时持续附带以避免被清除）。会话建立后若首轮没有成功回执，恢复时会补发指令。正常续聊时忽略新传入的 `system_prompt`（pi 续聊沿用既有指令）。每轮的 `prompt.txt` 记录当轮交办、上下文和执行边界。
 
-插件自己约定额外返回字段，并从 `ctx.result.verdict` 读取。需要人工决策时返回 `needs_attention`。
+插件自己约定额外返回字段，并从 `ctx.result.verdict` 读取。内置 `review` 将正式审查的 `"review":"rejected"` 视为退回，即使同时返回 `needs_attention`，前两轮也会交回原会话修复，第三轮仍未通过则暂停。需要人工决策时返回 `needs_attention` 并省略 `review`。自定义插件应显式处理这两种情况。
 
 ## 看板阶段与流程历史
 
