@@ -93,11 +93,11 @@ python3 -m notion_agent run
 - 派单或评论续聊读取任务正文及直接父卡中的 `image` 块，保留正文顺序、图注与块 ID，并通过调度器现有的 Notion API 连接获取下载地址（仅首版支持直接上传到 Notion 的 PNG/JPEG）。
 - 下载后的图片按内容 SHA-256 缓存在 `<state_dir>/image-cache/`，并在本地 SQLite 记录「图片块 ID + 最后编辑时间 → 内容哈希」。同一块未修改时直接命中缓存；不同块上传相同字节只保留一份文件；换图或缓存被清理后重新获取地址并下载。
 - 缓存保留天数由 `config.toml` 的 `image_cache_days` 控制，默认 30 天，从最后一次使用起算；共用图片的任意一次使用都会刷新最近使用时间。调度器低频清理过期缓存，并保护正在执行任务引用的图片。
-- 执行器接入：Codex 通过 App Server `localImage` 传图；Claude Code 通过 `stream-json` 图片内容块传图；macOS 上的 agy 通过 ACP `session/prompt` 图片块传图（启动前校验 `agentCapabilities.promptCapabilities.image` 能力声明）。若配置关闭了 `live_steer = false`（回退旧版单次 CLI）、执行器未声明图片能力或图片下载/校验失败，沿用接单失败流程并在 Notion 写明图片及原因。
+- 执行器接入：Codex 通过 App Server `localImage` 传图；Claude Code 通过 `stream-json` 图片内容块传图；macOS 上的 agy 通过 ACP `session/prompt` 图片块传图（启动前校验 `agentCapabilities.promptCapabilities.image` 能力声明）；pi 通过 RPC `prompt.images` 传图（启动后核验 `get_state` 返回的 `model.input`）。若配置关闭了 `live_steer = false`（回退旧版单次 CLI，pi 始终走 RPC 除外）、执行器未声明图片能力或图片下载/校验失败，沿用接单失败流程并在 Notion 写明图片及原因。
 
 ### 评论里派发和续聊
 
-在 issue 的页面级评论或已有页面讨论线程中，直接输入 `@codex 请修正反馈`、`@claude review 当前改动` 或 `@agy 再检查一次`。`@Claude Code` 也是有效写法。大小写不敏感，直接键入文字即可。
+在 issue 的页面级评论或已有页面讨论线程中，直接输入 `@codex 请修正反馈`、`@claude review 当前改动`、`@agy 再检查一次` 或 `@pi 补充边界测试`。`@Claude Code` 也是有效写法。大小写不敏感，直接键入文字即可。
 
 - 同一 issue 内各 Agent 独立持有会话：目标 Agent 已有本机会话就通过明确的会话 ID 续聊，首次加入则创建会话。无论由「待办」还是评论 `@` 触发，每轮都会生成新运行 ID，并收到任务及直接父卡正文的变化、新增交付（最后 48000 字符）和新增或修改过的可见评论（最后 24000 字符，含未点名的补充；评论触发附带截至触发评论的可见评论，本次指令完整保留）。
 - 评论 `@` 只指定本轮执行人，不改变卡片的默认「执行人」；改派「执行人」后再设为「待办」即可按新执行人派单并复用其已有会话。每轮接单的 Agent 都会更新运行摘要、最近运行 ID 和任务状态：接单后进入「执行中」，交付后按本轮结果进入「待我验收」或「需处理」。
@@ -138,7 +138,7 @@ provider = "worktree"
 - 回执在触发评论所在的讨论中区分「补充已送入当前轮」「将沿原会话续聊」「已由原会话的后续输入处理」及「无法确认」。不同 Agent 的点名仍按普通派单处理；不同时运行同一卡的两个 Agent。
 - 按评论 ID 和 Agent 持久去重。若服务中断或协议未确认接收，保留不确定状态、不自动重投；先检查原轮结果，再决定是否新发评论。明确没进原轮的补充才能按原会话续聊。已进入原轮的补充不会作为后续评论指令再次送入。
 - 接单前记录已有开放评论的 ID，用来区分同一分钟的旧评论和新补充。如果拉取基线失败，则退回保守的时间比较，可能漏过开工同一分钟的补充。若 Agent 在创建会话前启动失败，只尝试续接同卡、同 Agent、同项目目录下可确认的原会话；找不到时会回执说明，不会反复重试。
-- 本机验证版本：Codex CLI `0.169.0`（App Server `turn/steer` 绑定线程与轮次）、Claude Code `2.1.308`（Agent SDK 兼容的 CLI 双向 `stream-json`，用结果中的消息 UUID 区分原轮与下一轮；首条结果后最多再等 30 秒确认，仍受全局超时限制）、agy `1.5.23`（`agy acp`）。可对任一 Agent 配置 `live_steer = false` 回退旧 CLI；`once` 不开实时扫描。Codex App Server 支持配置参数 `--sandbox`、`--model`、`-c`、功能开关及 `--strict-config`；其他旧 `exec` 专属参数需先迁移。
+- 本机验证版本：Codex CLI `0.169.0`（App Server `turn/steer` 绑定线程与轮次）、Claude Code `2.1.308`（Agent SDK 兼容的 CLI 双向 `stream-json`，用结果中的消息 UUID 区分原轮与下一轮；首条结果后最多再等 30 秒确认，仍受全局超时限制）、agy `1.5.23`（`agy acp`）、pi `1.11.0`（`pi --mode rpc`，运行中补充通过 `prompt` + `streamingBehavior: "steer"` 发送，空闲竞态下转为同进程续跑，非实时打断进行中的工具调用）。可对任一 Agent 配置 `live_steer = false` 关闭运行中补充（Codex/Claude Code/agy 回退旧 CLI，pi 保持单轮 RPC）；`once` 不开实时扫描。Codex App Server 支持配置参数 `--sandbox`、`--model`、`-c`、功能开关及 `--strict-config`；其他旧 `exec` 专属参数需先迁移。
 - agy 接单取决于本机 Agent 配置及 CLI 是否可执行。权限统一由 `[permissions]` / `[agents.agy.permissions]` 声明：未配置 `profile` 时默认 `workspace_write`（保留沙箱与工作区内限制，拒绝协议审批请求）；如需放开 agy 权限，在 `[agents.agy.permissions]` 显式配置 `profile = "full_access"`。请在服务账号与实际项目路径下核对模型、代理及自定义权限规则。
 
 最终回答须包含完整结果和最后一行验收 JSON（提示词由服务生成）。进程退出码 0、CLI 协议成功、明确声明满足验收条件，才进入「待我验收」；否则「需处理」。Claude Code 和 agy 报告的工具权限拒绝也会阻止交付成功。AI 的声明是交付依据，成果质量和验收仍由用户判断。
@@ -175,10 +175,12 @@ HTTPS_PROXY = "socks5://127.0.0.1:7890"
   - **Codex**：支持 `read_only`、`workspace_write`、`full_access`、`custom`；统一档位下 `exec`（单次）与 `app-server`（live）均显式传入沙箱参数与 `-c approval_policy="never"`；未配置或 `custom` 模式原样沿用 `args`，快照标记 `tool_approval = "unmanaged"`（不将用户自定义 `args` 误报为已拒绝审批）。
   - **Claude Code**：支持 `full_access`、`custom`（不将 `dontAsk`/`plan` 伪装为等价的工作区或只读沙箱）；未配置时兼容旧 `args`。
   - **agy**：支持 `workspace_write`（默认）与 `full_access`。`workspace_write` 使用 `--sandbox`、`auto` 模式及工作区内设置，可搭配 `allow` / `ask` / `deny` 细粒度规则数组；`full_access` 使用 `--dangerously-skip-permissions`、关闭终端沙箱、允许工作区外访问、设置 `toolPermission = "always-proceed"` 且不切回 `auto` 模式。由于尚未经真实端到端轮次验证 `--dangerously-skip-permissions` 与 `ask`/`deny` 的优先级，当前明确禁止在 `full_access` 下同时配置 `ask`/`deny` 规则，避免误以为拒绝规则有保障。
+  - **pi**：支持 `full_access`、`custom`（未配置时沿用 `args`；pi 无内建 OS 沙箱与工具审批回调，以当前 OS 用户权限直接执行工具，不将自身伪装为 `workspace_write` 或 `read_only`）。
 - **审批与沙箱约束（跨运行路径一致）**：`tool_approval` 与 `profile` 独立建模，并按各 Agent 在 live 协议路径与单次 CLI 路径上能可靠兑现的范围严格校验，不可靠或跨路径不一致的组合会在启动前报错：
   - `Codex`：统一档位下仅支持 `tool_approval = "deny"`（`exec` 与 `app-server` 均显式注入 `-c approval_policy="never"`，live 路径同时传 `approvalPolicy="never"` 并拒绝未授权回调）；`custom`/`legacy_args` 下标记为 `unmanaged`（由自定义 `args` 决定，且不允许同时声明 `tool_approval`）。
   - `Claude Code`：`not_applicable`（无协议审批回调，不支持配置 `tool_approval`）。
   - `agy`：`workspace_write` 仅支持 `tool_approval = "deny"`（ACP 与单次路径均拒绝审批）；`full_access` 仅支持 `tool_approval = "auto_approve"`（传入 `--dangerously-skip-permissions` 与 `always-proceed`，无法可靠保证拒绝审批，配置 `tool_approval = "deny"` 会直接报错）。
+  - `pi`：`not_applicable`（无协议工具审批回调；无人值守模式下收到 `extension_ui_request` 的 `select`/`confirm`/`input`/`editor` 交互弹窗会自动回复 `cancelled: true` 并记录 `notion_permission` 审计日志）。
   - 用户输入（`requestUserInput`）、MCP `elicitation`、动态权限扩展（`item/permissions/requestApproval`）及未识别请求在无人值守模式下始终拒绝，并在 `events.jsonl` 记录 `notion_permission` 审计事件。
 - **旧参数兼容与冲突检查**：Codex 与 Claude Code 在未配置 `profile` 时原样保留旧 `args`；若同时配置了统一 `profile` 和冲突或扩展工作区边界的参数（如 Codex 的 `--sandbox`/`-s`/`-s<值>`/`--ask-for-approval`/`-a`/`-a<值>`/`-p`/`--profile`/`-c sandbox_mode=...`/`--add-dir`/`--cd`/`-C`/`-C<值>`/`--worktree` 等，Claude Code 的 `--permission-mode`/`--dangerously-skip-permissions`/`--restricted`/`--add-dir`/`--worktree`/`-w` 等），启动与 `doctor` 会明确报错；如需继续使用自定义目录或参数，可显式设置 `profile = "custom"`。
 - **诊断提示**：`python3 -m notion_agent doctor` 展示每个 Agent 的配置意图、来源与调度器生成的权限参数；实际权限仍受各 CLI 版本、账号策略及本机外部配置影响。已检测到的权限拒绝会使该轮交付判为「需处理」，即使 CLI 退出码为 0。参考 [Antigravity ACP](https://antigravity.google/docs/ide/extensions/acp/)、[CLI 非交互模式](https://antigravity.google/docs/cli/headless/) 和 [权限规则](https://antigravity.google/docs/permissions/)。
@@ -186,6 +188,27 @@ HTTPS_PROXY = "socks5://127.0.0.1:7890"
 1. 在部署目录运行 `python3 -m notion_agent doctor`，核对本机 agy 配置和 Notion 看板。
 2. 确认任务看板「执行人」和可选执行记录表的 `Agent` 字段包含 `agy`。
 3. 用关联到本机项目的测试卡派单，完成后在同一张卡评论 `@agy 请继续`，检查回复和会话是否正常。
+
+### 启用 pi
+
+在已安装并完成本机登录/模型配置的机器上，于 `config.toml` 增加 `[agents.pi]`。调度器统一使用 `pi --mode rpc` 启动，默认沿用本机 pi 的模型、扩展与账号配置（不硬编码模型、不切换账号），并默认附加 `--offline` 与 `--no-approve`（忽略不受信任的项目本地 `.pi/` 配置）。
+
+```toml
+[agents.pi]
+command = "/Users/your-user/.local/bin/pi"
+enabled = true
+# args = []
+
+# 如启用了全局 [permissions] 且为 workspace_write/read_only，请为 pi 显式配置：
+# [agents.pi.permissions]
+# profile = "full_access"
+```
+
+- 请勿在 `[agents.pi].args` 中传入 `--mode`、`--print`/`-p`、`--session`、`--session-id`、`--continue`/`-c`、`--resume`/`-r`、`--no-session` 或 `--fork`，这些模式与会话参数由调度器统一接管。
+- 续聊前先核验历史记录中的 `session_file` 仍存在，再通过 `--session <session_file>` 启动并用 `get_state` 核验 `sessionId` 一致且 `messageCount > 0`，每轮均持续传入 `--append-system-prompt` 防止 pi 在续聊时清除工作空间说明与调度协议，结束前再复核会话未发生漂移。
+- 运行中补充指令通过 `prompt` + `streamingBehavior: "steer"` 发送：流式中排队注入、恰逢空闲时在同一进程转为新一轮继续执行；对 `/` 开头的提示或补充自动加前缀保护，避免被当作斜杠命令吞掉；收到 `extension_ui_request` 交互弹窗自动回复取消，避免无人值守阻塞。
+- 仅当 `agent_settled(aborted=false)` 且末条助理 `message_end` 的 `stopReason == "stop"` 时才判定协议成功；遇到工具副作用、截断、中止、非 JSON 污染或进程中断时不误报成功且不自动重跑。
+- 启用步骤：运行 `python3 -m notion_agent doctor` 核对配置，确认任务看板「执行人」（及可选执行记录表 `Agent` 字段）包含 `pi`，再用测试卡验证派单、图片与 `@pi` 续聊。
 
 ## 按 Issue 禁用 Agent 记忆
 
@@ -248,7 +271,7 @@ Claude 的审查意见会回到同一讨论。如果需要 Codex 继续，Claude
 
 每轮任务执行时，「运行摘要」显示进度条、当前阶段和预计剩余时间。Agent 在开工制定计划后、切换阶段时，或持续工作约三分钟后有机会时刷新本轮报告。服务按配置的轮询间隔（默认 30 秒）扣减预计剩余时间，只在显示内容变化时回写。看板扫描退避期间，进度仍按原间隔尝试更新。超过原估计时显示「已超出预计时间」，任务继续执行。Agent 长时间等工具返回时，阶段更新也会延后。
 
-进度适用于首次派单、评论续聊和自动转派。运行摘要接收当前执行中的运行更新，交付后显示结果摘要。Codex、Claude Code 和 agy 共用提示词与上报格式。Agent 在助理消息中单独输出一行带有 `"type":"notion_progress"` 的 JSON，调度器从各 CLI 的事件流提取这一行，从收到进度时起倒计时。Agent 可沿用原有文件权限。
+进度适用于首次派单、评论续聊和自动转派。运行摘要接收当前执行中的运行更新，交付后显示结果摘要。Codex、Claude Code、agy 和 pi 共用提示词与上报格式。Agent 在助理消息中单独输出一行带有 `"type":"notion_progress"` 的 JSON，调度器从各 CLI 的事件流提取这一行，从收到进度时起倒计时。Agent 可沿用原有文件权限。
 
 Notion API 间歇失败时，「运行摘要」同时区分等待接单、Agent 正在执行与结果待回写重试：
 

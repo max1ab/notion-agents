@@ -1,6 +1,7 @@
 """Render scheduler instructions separately from the task and handoff."""
 import json
 
+from .executors import all_executors, find_executor
 from .notion import text_of
 from .progress import PROGRESS_MESSAGE
 from .store import updates_issue_status
@@ -26,7 +27,26 @@ def protocol_for(run):
     return "\n\n".join(parts)
 
 
-def _environment(run, agy_enabled):
+def _format_delegation_aliases(agy_enabled=False, enabled_agents=None):
+    if enabled_agents is None:
+        return "@codex、@claude 或 @agy" if agy_enabled else "@codex 或 @claude"
+    mentions = []
+    seen = set()
+    for name in enabled_agents:
+        executor = find_executor(name)
+        if executor is not None and executor.mention not in seen:
+            mentions.append(executor.mention)
+            seen.add(executor.mention)
+    if not mentions:
+        mentions = [ex.mention for ex in all_executors() if ex.name in ("Codex", "Claude Code")]
+    if len(mentions) == 1:
+        return mentions[0]
+    if len(mentions) == 2:
+        return f"{mentions[0]} 或 {mentions[1]}"
+    return "、".join(mentions[:-1]) + f" 或 {mentions[-1]}"
+
+
+def _environment(run, agy_enabled, enabled_agents=None):
     workspace_rule = "保留目录里的已有改动，不创建 worktree 或切换分支。"
     if branch := run.get("workspace_branch"):
         workspace_rule = (
@@ -46,7 +66,7 @@ def _environment(run, agy_enabled):
     if run.get("harness"):
         lines.append("本轮无需自行点名转派。")
     else:
-        aliases = "@codex、@claude 或 @agy" if agy_enabled else "@codex 或 @claude"
+        aliases = _format_delegation_aliases(agy_enabled=agy_enabled, enabled_agents=enabled_agents)
         lines.append(f"本卡允许 Agent 转派。需要交办时，在可见回复末尾单独写一行 {aliases} 加具体要求，然后另起一行输出验收结果。")
     return "\n".join(lines)
 
@@ -67,7 +87,7 @@ def _background(run):
     return prompt.rstrip()
 
 
-def prompt_for(run, *, agy_enabled=False):
+def prompt_for(run, *, agy_enabled=False, enabled_agents=None):
     task = run["snapshot"]
     flow = run.get("harness")
     action = run.get("automatic")
@@ -92,5 +112,5 @@ def prompt_for(run, *, agy_enabled=False):
         sections.append("相关历史（可能截断）\n" + run["context"])
     if action:
         sections.append(text_of(trigger["rich_text"]))
-    sections.append(_environment(run, agy_enabled))
+    sections.append(_environment(run, agy_enabled, enabled_agents=enabled_agents))
     return "\n\n".join(sections) + "\n"

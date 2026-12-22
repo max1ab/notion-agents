@@ -25,6 +25,7 @@ from .errors import (
     format_failure_markdown,
     format_failure_reply_notice,
 )
+from .executors import get_executor
 from .harnesses.single import AGENT_ALIASES, AGENT_ALIAS_PATTERN
 from .images import ImageCache, ImageError, image_capability_error, image_label
 from .lifecycle import (
@@ -683,9 +684,10 @@ class Worker:
             return str(error)
         if checked(page, "禁用记忆"):
             try:
-                extra = disable_memory_args_for(agent, c.agents[agent])
-                if extra and agent == "Codex" and c.agents[agent].get("live_steer", True):
-                    codex_app_server_args(extra, source_label="agents.Codex.disable_memory_args")
+                get_executor(agent).validate_disable_memory(
+                    c.agents[agent],
+                    live=c.agents[agent].get("live_steer", True),
+                )
             except ValueError as error:
                 return str(error)
         if not os.access(c.agents[agent]["command"], os.X_OK):
@@ -769,6 +771,7 @@ class Worker:
             run["answer"] = ""
             run.pop("final_answer", None)
             run["session_id"] = None
+            run.pop("session_file", None)
         final_answer = run.get("final_answer", run.get("answer", ""))
         verdict = outcome(final_answer)
         run["verdict"] = verdict
@@ -1487,6 +1490,7 @@ class Worker:
                     return await decline(f"{target_agent} 原会话已永久锁定，无法继续；请另建任务卡重新开始")
 
                 t0 = monotonic()
+                executor = get_executor(target_agent)
                 project = copy.deepcopy(self.config.projects[snapshot["project"]])
                 project_page_id = project.get("notion_page_id")
                 # Creating a session does not prove that the first turn reached the agent.
@@ -1494,15 +1498,17 @@ class Worker:
                                  if previous_session and r["agent"] == target_agent
                                  and r.get("session_id") == previous_session and r.get("protocol_success")
                                  and not r.get("error")), None)
-                guide_page_id = None if baseline else self.config.agent_guide_page_id
-                if baseline:
+                skip_instructions = bool(baseline) and not executor.needs_instructions_on_resume
+                guide_page_id = None if skip_instructions else self.config.agent_guide_page_id
+                if skip_instructions:
                     project.pop("instructions", None)
                     if flow:
                         flow.pop("system_prompt", None)
                 elif (previous_session and harness.same_policy(flow, previous.get("harness"))
                       and not flow.get("system_prompt")):
-                    # A manual retry may have no plugin instructions of its own.
-                    if previous_rules := previous["harness"].get("system_prompt"):
+                    # A manual retry or stateless-prompt executor may have no plugin instructions of its own.
+                    prior_harness = (baseline.get("harness") if baseline else None) or previous["harness"]
+                    if previous_rules := prior_harness.get("system_prompt"):
                         flow["system_prompt"] = previous_rules
 
                 async def read_guide():
@@ -1516,7 +1522,7 @@ class Worker:
                 async def read_project():
                     if not project_page_id:
                         return None, None
-                    if baseline:
+                    if skip_instructions:
                         return "", await asyncio.to_thread(self.notion.page, project_page_id)
                     try:
                         instructions = await asyncio.to_thread(self.notion.body, project_page_id)
@@ -1655,6 +1661,7 @@ class Worker:
                     elif card_retry:
                         claim_wait_seconds = elapsed_seconds(card_retry["first_failed_at"], started_at)
                     run_dir.mkdir(parents=True, mode=0o700)
+                    resume_meta = executor.resume_metadata(previous) if previous else {}
                     run = {"id": run_id, "page_id": page["id"], "phase": "claimed", "snapshot": snapshot,
                            "snapshot_hash": fingerprint(snapshot), "machine": self.config.machine_id,
                            "agent": target_agent, "agent_settings": self.config.agents[target_agent],
@@ -1662,6 +1669,7 @@ class Worker:
                            "run_dir": str(run_dir), "started_at": started_at, "delivery_format": "page_timeline",
                            "workspace_guide": {"page_id": guide_page_id, "content": guide},
                            "resume_session_id": previous_session,
+                           **resume_meta,
                            **planned, **initial_comments}
                     if previous_session and not baseline:
                         run["restore_instructions"] = True
@@ -1978,12 +1986,15 @@ class Worker:
                     return
 
                 # Write local prompt/instructions BEFORE flushing stats so stats latency never delays Agent launch.
-                agy_settings = config.agents.get("agy")
-                agy_enabled = bool(agy_settings and agy_settings.get("enabled", True))
-                prompt_text = prompt_for(run, agy_enabled=agy_enabled)
+                enabled_agents = [
+                    name for name in AGENT_NAMES
+                    if (agent_cfg := config.agents.get(name)) and agent_cfg.get("enabled", True)
+                ]
+                prompt_text = prompt_for(run, enabled_agents=enabled_agents)
+                needs_resume_instructions = get_executor(run["agent"]).needs_instructions_on_resume
 
                 def write_local_inputs():
-                    if not run.get("resume_session_id") or run.get("restore_instructions"):
+                    if not run.get("resume_session_id") or run.get("restore_instructions") or needs_resume_instructions:
                         (run_dir / "project-instructions.txt").write_text(run["project_settings"].get("instructions", ""))
                         (run_dir / "workspace-guide.txt").write_text(run["workspace_guide"]["content"])
                         (run_dir / "protocol.txt").write_text(protocol_for(run))
@@ -2009,6 +2020,7 @@ class Worker:
                     await self.flush_stats_async(run)
 
                 original_resume = run.get("resume_session_id")
+                original_resume_file = run.get("resume_session_file")
                 max_retries = len(EXECUTION_RETRY_DELAYS)
                 attempt = 0
                 exec_start = None
@@ -2185,8 +2197,11 @@ class Worker:
                             ):
                                 run.pop(key, None)
                             run.pop("session_id", None)
+                            run.pop("session_file", None)
                             if original_resume is not None:
                                 run["resume_session_id"] = original_resume
+                            if original_resume_file is not None:
+                                run["resume_session_file"] = original_resume_file
                             run["phase"] = "claimed"
                             self.store.put(run)
                             continue

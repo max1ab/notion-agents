@@ -1,9 +1,11 @@
 """Default final-line delegation, including a return to the original session."""
 import re
 
+from ..executors import agent_alias_pattern, agent_aliases
 
-AGENT_ALIASES = {"codex": "Codex", "claude": "Claude Code", "claude code": "Claude Code", "agy": "agy"}
-AGENT_ALIAS_PATTERN = r"codex|claude(?:[ \t]+code)?|agy"
+
+AGENT_ALIASES = agent_aliases()
+AGENT_ALIAS_PATTERN = agent_alias_pattern()
 
 
 def delegation_request(run, answer):

@@ -60,14 +60,14 @@ python3 -m notion_agent trust-harness /absolute/path/to/project
 
 - `issue.created` 在「待办」接单时触发，包括重新设置待办。未定义时由当前执行人按任务正文执行。
 - `comment.received` 处理新接单的点名评论，提供 `ctx.comment` 和 `ctx.human`（按评论作者类型判断）。默认 `ctx.manual()` 只回复本轮，不启动自动流程。直接进入活跃会话的 steer 不产生新事件。
-- `agy.completed`、`Codex.completed`、`Claude Code.completed` 按实际执行人触发。未定义时默认等待验收。`ctx.round` 是本次流程中该 Agent 的完成次数。`ctx.result` 提供回复末尾 48000 字符 `reply` 和验收 JSON `verdict`。插件自行解释业务字段。
+- `agy.completed`、`Codex.completed`、`Claude Code.completed`、`pi.completed` 按实际执行人触发。未定义时默认等待验收。`ctx.round` 是本次流程中该 Agent 的完成次数。`ctx.result` 提供回复末尾 48000 字符 `reply` 和验收 JSON `verdict`。插件自行解释业务字段。
 - `ctx.run(agent, prompt, *, summary=None, system_prompt="", outcome_label=None, **state)` 在接单时设置本轮要求，在完成时派发下一轮。`ctx.wait(summary, *, outcome_label=None, **state)` 等待人工验收，`ctx.block(summary, *, outcome_label=None, **state)` 暂停流程。完成事件可用 `outcome_label` 指定本轮历史标签，默认由执行结果决定。所有额外关键字（包括 `node`、`round`、`stage`）均原样保存在 `ctx.state`。展示层按 `node`（缺省回退 `stage`）和正整数 `round` 渲染当前阶段，非字符串 `node` 或非正整数 `round` 会静默忽略而不影响流程执行。任务快照在 `ctx.issue`。
 
 ## 交接消息与输出协议
 
 每张卡按 Agent 分别建立会话。`ctx.run` 和 `ctx.manual` 可用 `system_prompt` 提供会话指令，可以共用、按角色编写或省略。首次参与可能来自自动派单或用户评论，请在每个可能的入口提供需要的指令。这个参数不进入 `ctx.state`。
 
-首轮运行目录中的 `workspace-guide.txt`、`project-instructions.txt`、`protocol.txt` 和可选的 `harness-instructions.txt` 保存会话指令。Codex 和 Claude Code 使用各自的指令通道，agy 将指令放在首条消息开头。会话建立后若首轮没有成功回执，恢复时会补发指令。正常续聊时忽略新传入的 `system_prompt`。每轮的 `prompt.txt` 记录当轮交办、上下文和执行边界。
+首轮运行目录中的 `workspace-guide.txt`、`project-instructions.txt`、`protocol.txt` 和可选的 `harness-instructions.txt` 保存会话指令。Codex 和 Claude Code 使用各自的指令通道，agy 将指令放在首条消息开头，pi 通过 `--append-system-prompt` 文件传入（且续聊时持续附带以避免被清除）。会话建立后若首轮没有成功回执，恢复时会补发指令。正常续聊时忽略新传入的 `system_prompt`（pi 续聊沿用既有指令）。每轮的 `prompt.txt` 记录当轮交办、上下文和执行边界。
 
 插件自己约定额外返回字段，并从 `ctx.result.verdict` 读取。需要人工决策时返回 `needs_attention`。
 

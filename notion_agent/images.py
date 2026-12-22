@@ -60,11 +60,13 @@ def format_image_placeholder(index: int, block_id: str, caption: str) -> str:
 def image_capability_error(agent: str, agent_settings: dict, images: list[dict]) -> str:
     if not images:
         return ""
+    from .executors import find_executor
     head = image_label(images[0])
     count = f"等 {len(images)} 张图片" if len(images) > 1 else ""
-    if agent not in ("Codex", "Claude Code", "agy"):
+    executor = find_executor(agent)
+    if executor is None or not executor.supports_images:
         return f"{head}{count}无法交给 {agent}：该执行器不支持图片输入"
-    if not agent_settings.get("live_steer", True):
+    if not agent_settings.get("live_steer", True) and not executor.supports_oneshot_images:
         return f"{head}{count}无法交给 {agent}：当前配置关闭了 live_steer，旧版单次 CLI 路径不支持图片输入"
     return ""
 

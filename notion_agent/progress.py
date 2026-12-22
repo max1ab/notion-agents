@@ -5,6 +5,7 @@ import json
 import math
 
 from .errors import RunFailure, format_failure_summary
+from .executors import get_executor
 
 
 PROGRESS_MESSAGE = "notion_progress"
@@ -194,6 +195,7 @@ class ProgressStream:
     """Read one run's assistant messages from its CLI event log."""
 
     def __init__(self, agent):
+        self.executor = get_executor(agent)
         self.agent = agent
         self.offset = 0
         self.partial = ""
@@ -222,29 +224,7 @@ class ProgressStream:
                     self.received_at = current_time
 
     def read_event(self, event, current_time):
-        if self.agent == "Codex":
-            # The App Server bridge normalizes completed messages to the exec format.
-            if event.get("type") == "item.completed":
-                item = event.get("item") or {}
-                if item.get("type") == "agent_message":
-                    self.read_text(item.get("text"), True, current_time)
-        elif self.agent == "Claude Code":
-            if event.get("type") == "assistant" and not event.get("parent_tool_use_id"):
-                message = event.get("message") or {}
-                for block in message.get("content") or ():
-                    if isinstance(block, dict) and block.get("type") == "text":
-                        self.read_text(block.get("text"), True, current_time)
-        elif event.get("event") == "step_update":
-            update = event.get("step_update") or {}
-            if update.get("step_type") == "agent_response":
-                self.read_text(update.get("text_delta"), update.get("state") == "DONE", current_time)
-        elif event.get("method") == "session/update":
-            update = (event.get("params") or {}).get("update") or {}
-            kind = update.get("sessionUpdate")
-            if kind == "agent_message_chunk":
-                self.read_text((update.get("content") or {}).get("text"), False, current_time)
-            elif kind == "tool_call":
-                self.read_text("", True, current_time)
+        self.executor.read_progress_event(self, event, current_time)
 
     def summary(self, path, current_time):
         try:

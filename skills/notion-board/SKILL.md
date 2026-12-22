@@ -1,6 +1,6 @@
 ---
 name: notion-board
-description: 使用 notion-agents 的 Notion 任务看板查进展、创建 Issue 或子任务、派给 Codex / Claude Code / agy、评论续聊和验收。适用于从本地会话操作任务看板或接收调度器派单。普通 Notion 文档编辑无需此 Skill。
+description: 使用 notion-agents 的 Notion 任务看板查进展、创建 Issue 或子任务、派给 Codex / Claude Code / agy / pi、评论续聊和验收。适用于从本地会话操作任务看板或接收调度器派单。普通 Notion 文档编辑无需此 Skill。
 ---
 
 # Notion 任务看板
@@ -34,7 +34,7 @@ ntn api /v1/comments block_id=="$CARD"
 | 任务 | 具体、可辨认的标题，正文单独写进页面 |
 | 项目 | 关联一条项目记录，核对执行机器、目录、Worktree 和 Harness |
 | 类型 | 按看板已有选项选择，核对项目插件对该类型的流程约定 |
-| 执行人 | Codex、Claude Code、agy 或人工选项 None |
+| 执行人 | Codex、Claude Code、agy、pi 或人工选项 None |
 | 状态 | 先建草稿，确认内容和用户的派单意图后改为待办 |
 
 子任务在子卡上关联直接父卡，父项字段名以实际表为准。项目、类型和执行人可逐项留空继承最近的祖先配置，Notion 界面可能仍显示空白。只有直接父卡正文作为父级上下文。每张卡独立派发、独立验收。
@@ -59,7 +59,7 @@ ntn api "/v1/pages/$CARD" -X PATCH 'properties[状态][status][name]=待办'
 ## 在原卡继续
 
 - **单次请人看一下**。在开放卡片上新发页面评论，用普通文字只点名一位 Agent，例如 `@agy`，写清具体要求。默认手动评论只处理这一轮，自定义 Harness 可接管评论。不要同时改待办。要完全绕开 Harness，可在正确工作区直接调用目标 CLI。
-- **交回原执行人**。有补充时先发普通评论，避免写入 `@codex`、`@claude`、`@agy` 等触发词。读回后再改为「待办」，由当前生效的执行人接单。同卡各 Agent 有独立会话，已有会话会续用。普通评论提供背景，编辑已处理的评论不会重新派发。
+- **交回原执行人**。有补充时先发普通评论，避免写入 `@codex`、`@claude`、`@agy`、`@pi` 等触发词。读回后再改为「待办」，由当前生效的执行人接单。同卡各 Agent 有独立会话，已有会话会续用。普通评论提供背景，编辑已处理的评论不会重新派发。
 - **运行中补充**。新评论点名正在执行的 Agent。能否即时送达取决于执行器，查看回执。点名其他 Agent 会排队，不能打断当前会话。
 
 ```sh

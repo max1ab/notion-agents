@@ -8,6 +8,7 @@ import signal
 from datetime import datetime, timezone
 from pathlib import Path
 
+from .executors import find_executor
 from .notion import NotionError, value
 from .progress import parse_iso
 from .runners import parse_events, process_alive, process_stamp
@@ -111,6 +112,8 @@ def _preserve_local_events(run):
         parsed = parse_events(event_file, run.get("agent"))
         if parsed.get("session_id") and not run.get("session_id"):
             run["session_id"] = parsed["session_id"]
+        if parsed.get("session_file") and not run.get("session_file"):
+            run["session_file"] = parsed["session_file"]
         if parsed.get("answer") and not run.get("answer"):
             run["answer"] = parsed["answer"]
         if parsed.get("protocol_error") and not run.get("protocol_error"):
@@ -119,9 +122,10 @@ def _preserve_local_events(run):
             run["protocol_success"] = parsed.get("protocol_success", False)
         if parsed.get("permission_denied"):
             run["permission_denied"] = True
-    last = path / "last-message.txt"
-    if run.get("agent") == "Codex" and last.is_file() and not run.get("answer"):
-        run["answer"] = last.read_text()
+    if not run.get("answer"):
+        executor = find_executor(run.get("agent"))
+        if executor is not None:
+            executor.finalize_answer(run, path)
 
 
 class Lifecycle:

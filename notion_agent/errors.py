@@ -145,6 +145,7 @@ _TEXT_FALLBACK_RULES: tuple[tuple[str, re.Pattern[str]], ...] = (
         re.compile(
             r"\bmodel[_ -]?(?:not[_ -]?found|unavailable|invalid|unsupported)\b"
             r"|\b(?:invalid|unknown|unsupported|unavailable)\s+model\b"
+            r"|\bno\s+model\s+selected\b"
             r"|(?:the\s+)?model\b[^.\n]{0,80}\b(?:not\s+found|does\s+not\s+exist|unavailable|"
             r"not\s+available|not\s+supported|unsupported|deprecated|invalid|disabled|do\s+not\s+have\s+access)"
             r"|not_found_error[^.\n]{0,60}\bmodel\b|session/set_model\s*:"
@@ -157,7 +158,7 @@ _TEXT_FALLBACK_RULES: tuple[tuple[str, re.Pattern[str]], ...] = (
         re.compile(
             r"invalid\s+transport|unrecognized\s+option|unexpected\s+argument|unknown\s+(?:option|flag)"
             r"|error\s+loading\s+config|failed\s+to\s+load\s+bootstrap\s+configuration|config\.toml|strict-config"
-            r"|disable_memory_args|Codex\s+App\s+Server\s+不支持配置参数|Codex\s+参数.*缺少值",
+            r"|disable_memory_args|Codex\s+App\s+Server\s+不支持配置参数|Codex\s+参数.*缺少值|pi\s+不支持配置参数",
             re.I,
         ),
     ),
@@ -165,7 +166,7 @@ _TEXT_FALLBACK_RULES: tuple[tuple[str, re.Pattern[str]], ...] = (
         "auth_failed",
         re.compile(
             r"not\s+logged\s+in|login\s+required|\bunauthorized\b|\b(?:http|status(?:_code)?)\s*[:=]?\s*401\b"
-            r"|authentication[_ ]?(?:failed|error)|(?:invalid|missing)[_ ]?api[_ ]?key"
+            r"|authentication[_ ]?(?:failed|error)|(?:invalid|missing)[_ ]?api[_ ]?key|no\s+api\s+key\s+found"
             r"|(?:expired|invalid)\s+token|token\s+expired|billing[_ ]?error|credit\s+balance\s+is\s+too\s+low"
             r"|insufficient[_ ]?quota|account\s+suspended|鉴权失败|登录态",
             re.I,
@@ -196,7 +197,8 @@ _TEXT_FALLBACK_RULES: tuple[tuple[str, re.Pattern[str]], ...] = (
     (
         "session_resume_failed",
         re.compile(
-            r"(?:CLI|Codex|Claude\s+Code)\s+未确认恢复指定(?:的)?原?会话|agy\s+未确认指定会话|会话\s*ID\s*不一致|会话无法恢复"
+            r"(?:CLI|Codex|Claude\s+Code|pi)\s+未确认恢复指定(?:的)?原?会话|agy\s+未确认指定会话|pi\s+会话无法恢复"
+            r"|会话\s*ID\s*(?:不一致|在执行期间发生变化)|会话文件路径(?:不一致|在执行期间发生变化)|会话无法恢复"
             r"|(?:session|thread|conversation)\s+not\s+found|no\s+conversation\s+found\s+with\s+session\s+id"
             r"|(?:failed\s+to|cannot|unable\s+to)\s+resume\s+(?:session|thread|conversation)"
             r"|thread/resume\s*:|session/resume\s*:",
@@ -208,6 +210,11 @@ _TEXT_FALLBACK_RULES: tuple[tuple[str, re.Pattern[str]], ...] = (
 _PROTOCOL_FRAMING_RE = re.compile(
     r"Agent\s+流在确认轮次结束前关闭|agy\s+未返回有效的最终结果|agy\s+未确认成功"
     r"|ACP\s+未返回有效的最终回答|未在流关闭后退出|轮次\s*ID\s*不一致"
+    r"|pi\s+未确认轮次结束|pi\s+执行被中止|pi\s+未返回最终助理消息|pi\s+输出因长度上限被截断"
+    r"|pi\s+响应未正常完成|pi\s+响应未完成|pi\s+将主提示词当作命令消费|pi\s+缺少已确认的会话\s*ID"
+    r"|pi\s+缺少已确认的会话文件路径|pi\s+未返回有效的会话文件路径|pi\s+在结束前会话复核阶段提前关闭连接"
+    r"|pi\s+结束前会话复核失败|pi\s+未返回主\s*prompt\s*命令的确认回执|pi\s+主提示词返回了非预期的处置状态"
+    r"|pi\s+结束时仍有未消费的排队指令|pi\s+运行中补充指令未确认消费完成"
     r"|\berror_max_turns\b|\berror_max_budget_usd\b",
     re.I,
 )
@@ -384,7 +391,8 @@ def _flatten_error_events(events) -> list[str]:
 
 
 def _agent_mention_hint(agent: str) -> str:
-    return {"Codex": "@codex", "Claude Code": "@claude", "agy": "@agy"}.get(agent, "@ Agent")
+    from .executors import mention_hint
+    return mention_hint(agent)
 
 
 def _detect_stage(run: dict, code: str, *, startup_failed: bool) -> str:
@@ -435,6 +443,25 @@ def _classify_prelaunch(run: dict) -> RunFailure:
     elif "Codex App Server 不支持配置参数" in raw_error or ("Codex 参数" in raw_error and "缺少值" in raw_error):
         code, msg = "config_error", "Codex 启动参数配置无效，请检查 config.toml 的 args 与 disable_memory_args"
         next_step = f"修正本机 config.toml 后用 {mention} 重试。"
+    elif "pi 不支持配置参数" in raw_error:
+        code, msg = "config_error", "pi 启动参数配置无效，请检查 config.toml 的 args 与 disable_memory_args"
+        next_step = f"修正本机 config.toml 后用 {mention} 重试。"
+    elif "会话无法恢复" in raw_error or "会话文件缺失" in raw_error:
+        code, msg = "session_resume_failed", "会话无法恢复或原会话文件缺失。"
+        next_step = f"请核对原会话状态后用 {mention} 重试或另建任务卡。"
+        return RunFailure(
+            source=agent if agent != UNKNOWN else "runner",
+            stage=STAGE_RESUME,
+            code=code,
+            message=msg,
+            summary_reason=msg,
+            retryable=NO,
+            can_resume=NO,
+            session_locked=False,
+            next_step=next_step,
+            startup_failed=True,
+            exit_code=run.get("exit_code"),
+        )
     elif "服务曾中断" in raw_error or "服务停止" in raw_error:
         code, msg = "interrupted", "服务中断，未自动重跑"
         next_step = f"确认服务恢复后用 {mention} 重试。"
@@ -636,10 +663,11 @@ def classify_run_failure(
         reply_empty=reply_empty,
     )
     stage = _detect_stage(run, code, startup_failed=startup_failed)
+    from .executors import find_executor
     source = (
         "runner" if code == "timeout"
         else "worker" if code == "interrupted"
-        else (agent if agent in ("Codex", "Claude Code", "agy") else UNKNOWN)
+        else (agent if find_executor(agent) is not None else UNKNOWN)
     )
     retryable, message, next_step = _describe_failure(
         code,

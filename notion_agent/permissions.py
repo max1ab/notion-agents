@@ -13,6 +13,7 @@ SUPPORTED_PROFILES: dict[str, tuple[str, ...]] = {
     "Codex": ("read_only", "workspace_write", "full_access", "custom"),
     "Claude Code": ("full_access", "custom"),
     "agy": ("workspace_write", "full_access"),
+    "pi": ("full_access", "custom"),
 }
 PROTOCOL_APPROVAL_AGENTS = frozenset({"Codex", "agy"})
 RULE_AGENTS = frozenset({"agy"})
@@ -131,6 +132,12 @@ def _check_supported_profile(agent_name: str, profile: str, source: str) -> None
         raise ValueError(
             f"Claude Code 不支持权限档位 {profile}（来源：{source_desc}；"
             "Claude Code CLI 不提供等价于工作区/只读沙箱的内建隔离）；"
+            f'请在 {section} 中设为 profile = "full_access"，或设为 profile = "custom" 并在 args 中显式配置'
+        )
+    if agent_name == "pi":
+        raise ValueError(
+            f"pi 不支持权限档位 {profile}（来源：{source_desc}；"
+            "pi CLI 不提供等价于工作区/只读沙箱的内建隔离）；"
             f'请在 {section} 中设为 profile = "full_access"，或设为 profile = "custom" 并在 args 中显式配置'
         )
     if agent_name == "agy":
@@ -274,6 +281,8 @@ def resolve_permission_policy(
     global_permissions: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Resolve and validate the effective permission policy for one agent."""
+    if agent_name not in SUPPORTED_PROFILES:
+        raise ValueError(f"未知执行器：{agent_name}")
     settings = agent_settings or {}
     global_perms = validate_global_permissions(global_permissions)
     agent_perms = _validate_agent_permissions_table(agent_name, settings.get("permissions"))
@@ -444,6 +453,11 @@ def compiled_permission_summary(agent_name: str, settings: dict[str, Any], polic
         if perm_args:
             return "cli=" + " ".join(perm_args)
         raw_args = settings.get("args") or []
+        return f"沿用 args={json.dumps(raw_args, ensure_ascii=False)}"
+    if agent_name == "pi":
+        raw_args = settings.get("args") or []
+        if policy.get("profile") == "full_access":
+            return "pi 无内建沙箱，以当前 OS 用户权限直接执行工具（默认附带 --no-approve）"
         return f"沿用 args={json.dumps(raw_args, ensure_ascii=False)}"
     return ""
 

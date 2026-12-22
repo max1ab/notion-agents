@@ -21,10 +21,12 @@ comments = true
 # - Codex: read_only | workspace_write | full_access | custom
 # - Claude Code: full_access | custom（不伪装为工作区/只读沙箱）
 # - agy: workspace_write | full_access（未配置时默认 workspace_write）
+# - pi: full_access | custom（无内建沙箱，以当前 OS 用户权限执行工具）
 # tool_approval（deny | auto_approve）按各 Agent 及执行路径的能力边界校验：
 # - Codex: 仅允许 deny（app-server 固定 approvalPolicy="never"，exec 无交互审批回调）
 # - Claude Code: 不适用（无协议审批回调）
 # - agy: workspace_write 仅允许 deny；full_access 仅允许 auto_approve（CLI 传入 --dangerously-skip-permissions）
+# - pi: 不适用（无协议审批回调；扩展 UI 对话框在无人值守模式下自动取消）
 # 用户输入、MCP elicitation 与动态权限扩展始终拒绝。
 # [permissions]
 # profile = "workspace_write"
@@ -66,6 +68,19 @@ disable_memory_args = ["--safe-mode"]
 # 方式 2：保持受限沙箱（默认 workspace_write，tool_approval=deny）并叠加细粒度规则
 # profile = "workspace_write"
 # deny = ["command(git push)"]
+
+# 在已安装 pi 的机器上按需启用，填写本机 CLI 的绝对路径。
+# 调度器固定通过 `pi --mode rpc` 启动，默认沿用本机 pi 的模型、扩展与账号配置（不硬编码模型或切换账号），
+# 并默认附带 `--offline` 与 `--no-approve`（忽略不受信任的项目本地 .pi 配置）。
+# 请勿在 args 中传入 --mode / --session / --session-id / --continue / --resume / --no-session / --fork。
+# [agents.pi]
+# command = "/Users/your-user/.local/bin/pi"
+# enabled = true
+# args = []
+# live_steer = true
+# 若启用了全局 [permissions] 且为 workspace_write/read_only，请为 pi 显式配置 full_access 或 custom：
+# [agents.pi.permissions]
+# profile = "full_access"
 
 [projects.research]
 path = "/absolute/path/to/reference-materials"

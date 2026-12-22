@@ -2,7 +2,7 @@
 
 **English** | [简体中文](README.zh-CN.md)
 
-Assign an issue in Notion to **Codex**, **Claude Code**, or **agy**. A worker on your Mac or Linux machine runs the agent in the project's local directory, posts the full answer on the issue, and moves the card to review. You can continue the session or ask another agent for a second opinion in the comments.
+Assign an issue in Notion to **Codex**, **Claude Code**, **agy**, or **pi**. A worker on your Mac or Linux machine runs the agent in the project's local directory, posts the full answer on the issue, and moves the card to review. You can continue the session or ask another agent for a second opinion in the comments.
 
 ![Notion task table with expanded sub-issues, agent assignments, progress bars, and review results](docs/images/all-tasks.png)
 
@@ -89,7 +89,7 @@ Write the request and acceptance criteria in the body of a new card. Set the fol
 | --- | --- |
 | 任务 · Title | A short description of the work |
 | 项目 · Project | One linked project |
-| 执行人 · Assignee | `Codex`, `Claude Code`, or `agy` |
+| 执行人 · Assignee | `Codex`, `Claude Code`, `agy`, or `pi` |
 | 类型 · Type | Any nonempty option from the board. Project plugins can route tasks by type. |
 | 状态 · Status | `草稿` (draft) while writing, then `待办` (to do) |
 
@@ -107,7 +107,7 @@ For manual work, select `None` or a human assignee. You can leave the assignee b
 
 Both code and research tasks run directly in the configured directory by default, including directories with uncommitted changes and non-Git projects. The scheduler uses the current checkout unless per-project Git worktrees are enabled. Authorize commits, pushes, and merges explicitly in the current request.
 
-Each agent on an issue starts its own session. At session start the worker reads the optional workspace guide (`agent_guide_page_id`), the project page body, and any instructions supplied by the Harness. Together they can contain up to 64,000 UTF-8 bytes. The worker saves them alongside the progress and result protocol in the first run directory. Codex receives developer instructions, Claude Code an appended system prompt, and agy a prefix to its first message.
+Each agent on an issue starts its own session. At session start the worker reads the optional workspace guide (`agent_guide_page_id`), the project page body, and any instructions supplied by the Harness. Together they can contain up to 64,000 UTF-8 bytes. The worker saves them alongside the progress and result protocol in the first run directory. Codex receives developer instructions, Claude Code an appended system prompt, agy a prefix to its first message, and pi an `--append-system-prompt` file (re-passed on resume because pi diffs system prompt sections across turns).
 
 After the first successful turn, follow-ups resume the same session without resending those instructions. If startup failed after the CLI allocated a session ID, the worker sends the instructions again on recovery. Edits to them affect new sessions. The worker still checks routing and permissions on each run. For a change that must apply immediately, put it in the current assignment.
 
@@ -142,7 +142,7 @@ The worker reads text, lists, nested blocks, code, tables, quotes, and links. It
 
 Upload PNG or JPEG images directly to the task or its direct parent. The worker preserves order and captions. It caches images by SHA-256 under `<state_dir>/image-cache/` and maps block IDs and edit times to cached files in SQLite. Identical images share a file. The `image_cache_days` setting defaults to 30 days since last use. Cleanup skips images used by active runs.
 
-Image tasks require the live protocol. Codex uses App Server `localImage`, Claude Code uses `stream-json` image blocks, and agy uses ACP `session/prompt` after an image capability check. Download, validation, or capability errors appear on the card.
+Image tasks require the live protocol. Codex uses App Server `localImage`, Claude Code uses `stream-json` image blocks, agy uses ACP `session/prompt` after an image capability check, and pi uses RPC `prompt.images` (checking `model.input` from `get_state`). Download, validation, or capability errors appear on the card.
 
 ## Continue a conversation
 
@@ -152,6 +152,7 @@ Type a plain-text mention in a page-level comment or an open discussion on the c
 @codex Add a regression test for the pagination bug.
 @claude Review the current changes and check the edge cases.
 @agy Compare the updated behavior with the original requirements.
+@pi Check the test coverage and summarize any gaps.
 ```
 
 Post each request as a separate comment for a back-and-forth review. Comment `@` mentions only choose the agent for that turn and do not change the card's default assignee. Each agent independently holds and resumes its own local session on the card—whether triggered by `@` or by setting the card to `待办` after keeping or switching the assignee—and every turn generates a new run ID and updates the status, run summary, and latest run ID. Both follow-up mentions and `待办` runs include changes to the task body or direct parent, up to 48,000 characters of intervening deliveries, and up to 24,000 characters of new or edited visible comments (including unmentioned supplement comments; comment triggers include visible comments through the triggering comment, and the current instruction is preserved in full).
@@ -231,15 +232,37 @@ Permission intent is configured via optional global `[permissions]` and per-agen
   - **Codex**: `read_only`, `workspace_write`, `full_access`, or `custom`. Unified profiles explicitly pass both sandbox mode and `-c approval_policy="never"` on both `exec` (one-shot) and `app-server` (live). Omitted (`legacy_args`) and `custom` preserve user `args` and report `tool_approval = "unmanaged"` rather than falsely claiming `deny`.
   - **Claude Code**: `full_access` or `custom` (omitted preserves legacy `args`; `dontAsk`/`plan` are not aliased as sandboxed profiles).
   - **agy**: `workspace_write` (default) or `full_access`. `workspace_write` uses `--sandbox`, `auto` mode, and workspace-only settings, and supports `allow`/`ask`/`deny` rule lists. `full_access` uses `--dangerously-skip-permissions`, disables the terminal sandbox, enables non-workspace access, sets `toolPermission = "always-proceed"`, and skips switching to `auto` mode. Combining `full_access` with `ask`/`deny` rules is rejected until rule precedence under `--dangerously-skip-permissions` is verified end-to-end.
+  - **pi**: `full_access` or `custom` (omitted preserves legacy `args`; pi runs tools directly with the current OS user permissions without a built-in sandbox, so `workspace_write` and `read_only` are rejected).
 - **Consistent sandbox & approval boundaries across execution paths**: `tool_approval` is modeled separately from `profile` and validated so unsupported or path-inconsistent combinations fail fast before launch:
   - **Codex**: unified profiles support only `tool_approval = "deny"` (`exec` and `app-server` both enforce `-c approval_policy="never"`, and live callbacks decline stray requests); `legacy_args`/`custom` report `unmanaged` and reject explicit `tool_approval`.
   - **Claude Code**: `not_applicable` (no protocol approval callbacks).
   - **agy**: `workspace_write` allows only `tool_approval = "deny"`; `full_access` allows only `tool_approval = "auto_approve"` (because `--dangerously-skip-permissions` and `always-proceed` auto-approve inside the CLI, so `tool_approval = "deny"` cannot be reliably enforced and is rejected).
+  - **pi**: `not_applicable` (no protocol tool-approval callback; interactive extension UI dialogs `select`/`confirm`/`input`/`editor` are automatically cancelled in unattended mode and logged as `notion_permission` audit entries).
   - Interactive user input (`requestUserInput`), MCP `elicitation`, dynamic permission grants (`item/permissions/requestApproval`), and unrecognized requests are always declined/rejected and logged as `notion_permission` audit entries in `events.jsonl`.
 - **Legacy `args` compatibility**: existing Codex and Claude Code `args` remain unchanged unless a unified `profile` is configured, in which case conflicting or boundary-expanding flags (including short attached forms like `-sdanger-full-access`, `-a`, `-p`, `-c sandbox_mode=...`, `--add-dir`, `--cd`/`-C`, and `--worktree`/`-w`) raise a clear error; use `profile = "custom"` to keep custom `args` or extra directories.
 - **Diagnostics**: `doctor` prints each agent's configured intent, source, and generated permission arguments; effective runtime permissions still depend on local CLI versions and external CLI configuration. See the [ACP guide](https://antigravity.google/docs/ide/extensions/acp/), [headless CLI guide](https://antigravity.google/docs/cli/headless/), and [permission rules](https://antigravity.google/docs/permissions/).
 
 Run `doctor`, add `agy` to the board's assignee options and the optional execution log's `Agent` options, then use a test card to check both initial dispatch and an `@agy` follow-up.
+
+### Enable pi
+
+Configure `pi` on machines where the CLI is installed and authenticated. The worker always drives `pi` through `pi --mode rpc`, inherits the local machine's default model, extensions, and credentials (without hardcoding a model or switching accounts), and adds `--offline` and `--no-approve` by default unless overridden.
+
+```toml
+[agents.pi]
+command = "/Users/your-user/.local/bin/pi"
+enabled = true
+# args = []
+
+# If global [permissions] uses workspace_write/read_only, override pi explicitly:
+# [agents.pi.permissions]
+# profile = "full_access"
+```
+
+- Do not pass `--mode`, `--print`, `-p`, `--session`, `--session-id`, `--continue`, `-c`, `--resume`, `-r`, `--no-session`, or `--fork` in `[agents.pi].args`; the worker manages RPC mode and session files directly.
+- Follow-ups verify that the recorded `session_file` still exists before spawning, resume via `--session <session_file>`, verify `sessionId` and `messageCount > 0` via `get_state`, re-attach `--append-system-prompt`, and check for session drift before exit.
+- Running supplements use `prompt` with `streamingBehavior = "steer"` (converting smoothly to a new turn if the primary turn just settled), cancel interactive `extension_ui_request` dialogs, and guard leading `/` inputs so user text is not consumed as a slash command.
+- Run `doctor`, add `pi` to the board's assignee options (and the optional execution log's `Agent` options), then test initial dispatch and `@pi` follow-up.
 
 ### Disable memory for one issue
 

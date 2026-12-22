@@ -10,30 +10,11 @@ import tomllib
 from dataclasses import dataclass, field
 from pathlib import Path
 
+from .executors import PROXY_VARIABLES, executor_names, get_executor, validate_agy
 from .permissions import resolve_permission_policy, validate_global_permissions
 
 
-AGENT_NAMES = ("Codex", "Claude Code", "agy")
-PROXY_VARIABLES = {"HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "NO_PROXY"}
-PROXY_VARIABLES |= {key.lower() for key in PROXY_VARIABLES}
-
-
-def validate_agy(agent):
-    if "enabled" in agent and not isinstance(agent["enabled"], bool):
-        raise ValueError("agy enabled 必须为布尔值")
-    if "dangerously_skip_permissions" in agent:
-        raise ValueError(
-            'agy 不支持 dangerously_skip_permissions 字段；请改在 [agents.agy.permissions] 中设置 profile = "full_access" 或 "workspace_write"'
-        )
-    if "args" in agent:
-        raise ValueError("agy 不支持自定义 args，请使用 [agents.agy.permissions] 配置权限")
-    if "disable_memory_args" in agent:
-        raise ValueError("agy 不支持自定义 disable_memory_args；未配置时默认无记忆并直接运行")
-    proxies = agent.get("proxy_env", {})
-    if not isinstance(proxies, dict) or not all(
-            key in PROXY_VARIABLES and isinstance(value, str) and "\0" not in value
-            for key, value in proxies.items()):
-        raise ValueError("agy proxy_env 只接受 HTTP_PROXY、HTTPS_PROXY、ALL_PROXY、NO_PROXY 及其小写环境变量")
+AGENT_NAMES = executor_names()
 
 
 def read_env(path: Path) -> dict[str, str]:
@@ -124,25 +105,9 @@ def load(path: Path) -> Config:
                 '显式配置禁用记忆参数（例如 ["--disable", "plugins", "--disable", "hooks", "--disable", "memories", '
                 '"-c", "mcp_servers.<服务名>.enabled=false"]）'
             )
-        if name == "agy":
-            validate_agy(agent)
-            if "acp_model" in agent and (not isinstance(agent["acp_model"], str) or not agent["acp_model"].strip()):
-                raise ValueError("agy acp_model 必须是非空字符串")
-        else:
-            if "args" in agent:
-                raw_args = agent["args"]
-                if not isinstance(raw_args, list) or not all(
-                        isinstance(item, str) and "\0" not in item for item in raw_args):
-                    raise ValueError(f"{name} args 必须为字符串数组")
-            if "disable_memory_args" in agent:
-                disable_args = agent["disable_memory_args"]
-                if (not isinstance(disable_args, list) or not disable_args
-                        or not all(isinstance(item, str) and item.strip() and "\0" not in item
-                                   for item in disable_args)):
-                    raise ValueError(
-                        f"{name} disable_memory_args 必须为非空字符串数组；"
-                        "若该 Agent 本机未安装记忆插件请删除该字段"
-                    )
+        if "enabled" in agent and not isinstance(agent["enabled"], bool):
+            raise ValueError(f"{name} enabled 必须为布尔值")
+        get_executor(name).validate_config(agent)
         resolve_permission_policy(name, agent, global_permissions)
     projects = data.get("projects", {})
     for project in projects.values():
