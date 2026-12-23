@@ -20,11 +20,21 @@ The worker uses Python 3.11+ and the standard library. It polls the Notion API e
 Install the small `ntn-agent` wrapper once, then point it at the worker's runtime config. Scheduler-launched agents receive this path automatically; manually opened agents can use it from any project directory. The wrapper injects the configured token only into the native `ntn` process and keeps personal `ntn` login state untouched.
 
 ```sh
-python3 -m pip install --user /path/to/notion-agent-server
+pipx install /path/to/notion-agent-server
+# ensure ~/.local/bin is on PATH, then:
 export NOTION_AGENT_CONFIG=/path/to/notion-agent-server/config.toml
 ntn-agent api /v1/users/me
 ```
 
+If `pipx` is unavailable, use an isolated venv instead of system `pip`:
+
+```sh
+python3 -m venv ~/.local/share/notion-agent-venv
+~/.local/share/notion-agent-venv/bin/python -m pip install /path/to/notion-agent-server
+ln -sf ~/.local/share/notion-agent-venv/bin/ntn-agent ~/.local/bin/ntn-agent
+```
+
+The default config fallback is `~/.config/notion-agent/config.toml`.
 Install the native `ntn` CLI on `PATH`. `ntn-agent` supports board and document operations via `api`, `pages`, `datasources`, and `files`. It uses the worker's `env_file` (default `.env`) or configured `token_file`, ignoring tokens in the calling shell. If neither file supplies a token, it fails instead of using a personal login. The worker itself still checks its environment first.
 
 The [Notion board skill](skills/notion-board/SKILL.md) shows agents how to find issues, create drafts, dispatch work, and follow up using Notion tools or `ntn-agent`. Link the `skills/notion-board` folder into your agent’s skills directory to use it outside this repository.

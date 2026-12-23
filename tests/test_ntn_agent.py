@@ -49,6 +49,7 @@ pathlib.Path(env["MOCK_CAPTURE"]).write_text(json.dumps({
     "api_base": env.get("NOTION_API_BASE_URL"),
     "docs_base": env.get("NOTION_API_DOCS_BASE_URL"),
     "env": env.get("NOTION_ENV"),
+    "visual": env.get("VISUAL"), "editor": env.get("EDITOR"),
 }))
 sys.stdout.buffer.write(sys.stdin.buffer.read())
 sys.stderr.write("mock stderr")
@@ -89,6 +90,8 @@ sys.exit(int(env.get("MOCK_EXIT", "0")))
         self.assertEqual(observed["api_base"], "https://api.notion.com")
         self.assertEqual(observed["docs_base"], "https://developers.notion.com")
         self.assertEqual(observed["env"], "prod")
+        self.assertEqual(observed["visual"], "")
+        self.assertEqual(observed["editor"], "")
 
     def test_custom_env_file_and_key_do_not_use_shell_even_for_api_token(self):
         for key in ("CUSTOM_TOKEN", "NOTION_API_TOKEN"):
@@ -156,6 +159,11 @@ sys.exit(int(env.get("MOCK_EXIT", "0")))
         self.assert_rejected(1, "引号未闭合", "api", "/v1/pages")
         self.config.write_text("")
         self.assert_rejected(1, "config.toml", "api", "/v1/pages")
+
+    def test_native_environment_disables_caller_editor_hooks(self):
+        env = ntn_agent._native_environment("fake-service", "NOTION_TOKEN")
+        self.assertEqual(env["VISUAL"], "")
+        self.assertEqual(env["EDITOR"], "")
 
     def test_interactive_page_input_cannot_launch_an_editor_with_credentials(self):
         with patch.object(sys, "stdin") as stdin:
