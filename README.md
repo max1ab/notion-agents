@@ -15,7 +15,19 @@ Assign an issue in Notion to **Codex**, **Claude Code**, **agy**, or **pi**. A w
 
 The worker uses Python 3.11+ and the standard library. It polls the Notion API every 30 seconds by default. Each agent uses its own local CLI, login, and permissions.
 
-The [Notion board skill](skills/notion-board/SKILL.md) shows agents how to find issues, create drafts, dispatch work, and follow up using Notion tools or `ntn`. Link the `skills/notion-board` folder into your agent’s skills directory to use it outside this repository.
+### Use the scheduler's Notion connection from any project
+
+Install the small `ntn-agent` wrapper once, then point it at the worker's runtime config. Scheduler-launched agents receive this path automatically; manually opened agents can use it from any project directory. The wrapper injects the configured token only into the native `ntn` process and keeps personal `ntn` login state untouched.
+
+```sh
+python3 -m pip install --user /path/to/notion-agent-server
+export NOTION_AGENT_CONFIG=/path/to/notion-agent-server/config.toml
+ntn-agent api /v1/users/me
+```
+
+Install the native `ntn` CLI on `PATH`. `ntn-agent` supports board and document operations via `api`, `pages`, `datasources`, and `files`. It uses the worker's `env_file` (default `.env`) or configured `token_file`, ignoring tokens in the calling shell. If neither file supplies a token, it fails instead of using a personal login. The worker itself still checks its environment first.
+
+The [Notion board skill](skills/notion-board/SKILL.md) shows agents how to find issues, create drafts, dispatch work, and follow up using Notion tools or `ntn-agent`. Link the `skills/notion-board` folder into your agent’s skills directory to use it outside this repository.
 
 ## Quick start
 

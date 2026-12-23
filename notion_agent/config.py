@@ -15,6 +15,7 @@ from .permissions import resolve_permission_policy, validate_global_permissions
 
 
 AGENT_NAMES = executor_names()
+NOTION_AGENT_CONFIG_ENV = "NOTION_AGENT_CONFIG"
 
 
 def read_env(path: Path) -> dict[str, str]:
@@ -63,8 +64,9 @@ class Config:
     image_cache_days: int = 30
     permissions: dict = field(default_factory=dict)
 
-    def token(self):
-        value = os.environ.get(self.token_env, "")
+    def token(self, *, use_environment: bool = True):
+        """The worker trusts its environment; an independently launched CLI must not."""
+        value = os.environ.get(self.token_env, "") if use_environment else ""
         if not value and self.env_file:
             value = read_env(self.env_file).get(self.token_env, "")
         if not value and self.token_file:
@@ -74,6 +76,8 @@ class Config:
             if stat.S_IMODE(mode) & 0o077:
                 raise ValueError("凭证文件权限必须为 0600")
             value = self.token_file.read_text().strip()
+        if not use_environment and not value.strip():
+            raise ValueError("缺少 Notion 凭证：请检查调度器的 env_file 或 token_file，不会回退个人 ntn 登录")
         if not value:
             raise ValueError(f"缺少 Notion 凭证：在 .env 中填写 {self.token_env} 或设置同名环境变量")
         return value

@@ -13,17 +13,19 @@ description: 使用 notion-agents 的 Notion 任务看板查进展、创建 Issu
 
 优先用用户给的卡片链接。找看板时，可从已连接的 Notion 搜索「任务看板」和「Agent 项目配置」，或读取本机服务配置中的 `data_source_id` 和 `projects_data_source_id`。只取所需字段，不输出凭据。核对工作区、项目和标题，重名时以页面 ID 区分。看板视图链接的 `v` 参数是视图 ID。
 
-使用已授权的 Notion 工具或本机 `ntn`。下例中 `TASKS` 和 `PROJECTS` 是两张表的数据源 ID，`PROJECT` 和 `CARD` 是项目记录和任务卡的页面 ID。先核对实际字段名和选项。列表有 `has_more` 时按 `next_cursor` 翻页。
+使用 `ntn-agent` 复用调度器的 Notion 连接。派单会话自动获得配置路径；手动会话可用 `NOTION_AGENT_CONFIG` 指向服务 `config.toml` 的绝对路径。无需读取 `.env`，连接失败时报告错误，不改用个人登录。
+
+下例中 `TASKS` 和 `PROJECTS` 是两张表的数据源 ID，`PROJECT` 和 `CARD` 是项目记录和任务卡的页面 ID。先核对实际字段名和选项。列表有 `has_more` 时按 `next_cursor` 翻页。
 
 ```sh
-ntn api "/v1/data_sources/$TASKS"
-ntn api "/v1/data_sources/$PROJECTS/query" -d '{"page_size":100}'
-ntn api "/v1/pages/$CARD"
-ntn pages get "$CARD"
-ntn api /v1/comments block_id=="$CARD"
+ntn-agent api "/v1/data_sources/$TASKS"
+ntn-agent api "/v1/data_sources/$PROJECTS/query" -d '{"page_size":100}'
+ntn-agent api "/v1/pages/$CARD"
+ntn-agent pages get "$CARD"
+ntn-agent api /v1/comments block_id=="$CARD"
 ```
 
-看「状态」「运行摘要」「流程阶段」了解当前进展，展开正文「对话记录」读实际交付，结合「流程历史」和页面评论判断谁在等谁。若 Markdown 省略折叠内容，用 `ntn api "/v1/blocks/$CARD/children"` 找到对应块，沿子块继续读。
+看「状态」「运行摘要」「流程阶段」了解当前进展，展开正文「对话记录」读实际交付，结合「流程历史」和页面评论判断谁在等谁。若 Markdown 省略折叠内容，用 `ntn-agent api "/v1/blocks/$CARD/children"` 找到对应块，沿子块继续读。
 
 ## 新建与派单
 
@@ -42,7 +44,7 @@ ntn api /v1/comments block_id=="$CARD"
 下面示例演示给 agy 准备一张调研卡，按用户要求替换内容。创建后用返回的页面 ID 设置 `CARD`，读回检查后再决定是否派出。
 
 ```sh
-ntn api /v1/pages -X POST "parent[data_source_id]=$TASKS" 'parent[type]=data_source_id' \
+ntn-agent api /v1/pages -X POST "parent[data_source_id]=$TASKS" 'parent[type]=data_source_id' \
   'properties[任务][title][0][text][content]=检查任务续聊行为' \
   "properties[项目][relation][0][id]=$PROJECT" \
   'properties[类型][select][name]=调研' 'properties[执行人][select][name]=agy' \
@@ -53,7 +55,7 @@ ntn api /v1/pages -X POST "parent[data_source_id]=$TASKS" 'parent[type]=data_sou
 用户已要求启动时，核对生效的项目、执行人和类型，尤其要检查子卡继承的值，再单独执行这一步。只想续聊时看下节。
 
 ```sh
-ntn api "/v1/pages/$CARD" -X PATCH 'properties[状态][status][name]=待办'
+ntn-agent api "/v1/pages/$CARD" -X PATCH 'properties[状态][status][name]=待办'
 ```
 
 ## 在原卡继续
@@ -63,7 +65,7 @@ ntn api "/v1/pages/$CARD" -X PATCH 'properties[状态][status][name]=待办'
 - **运行中补充**。新评论点名正在执行的 Agent。能否即时送达取决于执行器，查看回执。点名其他 Agent 会排队，不能打断当前会话。
 
 ```sh
-ntn api /v1/comments -X POST "parent[page_id]=$CARD" \
+ntn-agent api /v1/comments -X POST "parent[page_id]=$CARD" \
   'rich_text[0][text][content]=@agy 请只读复核上轮改动，报告影响交付的问题和证据。'
 ```
 
