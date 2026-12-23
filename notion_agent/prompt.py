@@ -12,14 +12,14 @@ def protocol_for(run):
     if updates_issue_status(run):
         example = {"type": PROGRESS_MESSAGE, "percent": 40, "remaining_minutes": 8, "stage": "正在补充集成测试"}
         parts.append(
-            "执行进度由调度器回写。开工时先报一次，阶段变化或持续工作约三分钟后再报。"
-            "在助理消息中单独输出一行 JSON，例如\n"
+            "开始第一项耗时操作前先报一次进度，阶段变化或持续工作约三分钟后再报。"
+            "每次将进度 JSON 单独写一行，随后继续执行下一步操作，无需等待用户回复。调度器会回写进度。例如\n"
             f"{json.dumps(example, ensure_ascii=False)}\n"
             "按实际进展估计百分比（整数 0–99）和剩余分钟（整数 1–1440，未知用 null）。"
             "阶段描述对用户可见，请勿包含私密信息。无法上报时继续工作。"
         )
     parts.append(
-        "直接向用户汇报成果、验证结果和未完成项，省略内部标识和日志。"
+        "本轮工作结束或遇到阻塞时，向用户汇报成果、验证结果和未完成项，省略内部标识和日志。"
         "最后单独输出一行 JSON，填写真实结果，无需测试时说明不适用。\n"
         '{"task_outcome":"ready_for_review","tests":"实际验证结果","limitations":"剩余限制"}\n'
         "只有完成本轮要求才用 ready_for_review。受阻、未完成或需要用户决定时用 needs_attention。"
