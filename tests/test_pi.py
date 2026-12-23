@@ -19,7 +19,7 @@ from notion_agent.images import ImageError
 from notion_agent.live import LiveTurn
 from notion_agent.notion import value
 from notion_agent.permissions import resolve_permission_policy
-from notion_agent.progress import ProgressStream
+from notion_agent.progress import PROGRESS_FILENAME, ProgressTracker, write_progress
 from notion_agent.prompt import prompt_for
 from notion_agent.runners import (
     child_environment,
@@ -61,8 +61,6 @@ class ExecutorInterfaceTests(unittest.TestCase):
                 disable_memory_args_for("MysteryAgent", {})
             with self.assertRaisesRegex(ValueError, "未知执行器"):
                 child_environment(cfg, "MysteryAgent", {})
-            with self.assertRaisesRegex(ValueError, "未知执行器"):
-                ProgressStream("MysteryAgent")
             with self.assertRaisesRegex(ValueError, "未知执行器"):
                 LiveTurn("MysteryAgent", SimpleNamespace(), io.StringIO())
             with self.assertRaisesRegex(ValueError, "未知执行器"):
@@ -338,39 +336,33 @@ class PiEventParsingAndProgressTests(unittest.TestCase):
         self.assertEqual(malformed["malformed_events"], 1)
         self.assertFalse(malformed["replay_safe"])
 
-    def test_pi_progress_stream_handles_deltas_and_message_end_fallback(self):
-        report = '{"type":"notion_progress","percent":65,"remaining_minutes":4,"stage":"正在验证 pi 协议"}'
-        stream = ProgressStream("pi")
+    def test_pi_progress_tracker_reads_atomic_file_and_resets_on_refresh(self):
+        from datetime import datetime, timezone
+        tracker = ProgressTracker("run-pi-1", attempt=0)
         with tempfile.TemporaryDirectory() as directory:
-            path = Path(directory) / "events.jsonl"
-            ev1 = {"type": "message_start", "message": {"role": "assistant"}}
-            ev2 = {"type": "message_update", "assistantMessageEvent": {"type": "text_delta", "delta": report[:25]}}
-            ev3 = {"type": "message_update", "assistantMessageEvent": {"type": "text_delta", "delta": report[25:]}}
-            ev4 = {"type": "tool_execution_start", "toolCallId": "t1", "toolName": "read"}
-            path.write_text("".join(json.dumps(e) + "\n" for e in (ev1, ev2)))
-            self.assertIsNone(stream.summary(path, 100))
-            with path.open("a") as fh:
-                fh.write("".join(json.dumps(e) + "\n" for e in (ev3, ev4)))
-            self.assertEqual(stream.summary(path, 110), "██████░░░░ 65% · 正在验证 pi 协议 · 约剩 4 分钟")
-            # message_end repeating text after deltas does not reset countdown timer.
-            ev5 = {
-                "type": "message_end",
-                "message": {"role": "assistant", "content": [{"type": "text", "text": report}], "stopReason": "stop"},
-            }
-            with path.open("a") as fh:
-                fh.write(json.dumps(ev5) + "\n")
-            self.assertEqual(stream.summary(path, 175), "██████░░░░ 65% · 正在验证 pi 协议 · 约剩 3 分钟")
-
-        # Fallback when provider emits only message_end without text_delta
-        stream2 = ProgressStream("pi")
-        with tempfile.TemporaryDirectory() as directory:
-            path = Path(directory) / "events.jsonl"
-            ev = {
-                "type": "message_end",
-                "message": {"role": "assistant", "content": [{"type": "text", "text": report}], "stopReason": "stop"},
-            }
-            path.write_text(json.dumps(ev) + "\n")
-            self.assertEqual(stream2.summary(path, 200), "██████░░░░ 65% · 正在验证 pi 协议 · 约剩 4 分钟")
+            run_dir = Path(directory)
+            path = run_dir / PROGRESS_FILENAME
+            self.assertIsNone(tracker.summary(path, 100))
+            t0 = datetime(2026, 12, 23, 2, 0, 0, tzinfo=timezone.utc)
+            write_progress(
+                65,
+                4,
+                "正在验证 pi 协议",
+                env={"NOTION_AGENT_RUN_DIR": str(run_dir), "NOTION_AGENT_RUN_ID": "run-pi-1", "NOTION_AGENT_ATTEMPT": "0"},
+                reported_at=t0,
+            )
+            self.assertEqual(tracker.summary(path, t0.timestamp() + 10), "██████░░░░ 65% · 正在验证 pi 协议 · 约剩 4 分钟")
+            self.assertEqual(tracker.summary(path, t0.timestamp() + 75), "██████░░░░ 65% · 正在验证 pi 协议 · 约剩 3 分钟")
+            # Refreshing progress resets countdown from the new reported_at timestamp.
+            t1 = datetime(2026, 12, 23, 2, 2, 0, tzinfo=timezone.utc)
+            write_progress(
+                65,
+                4,
+                "正在验证 pi 协议",
+                env={"NOTION_AGENT_RUN_DIR": str(run_dir), "NOTION_AGENT_RUN_ID": "run-pi-1", "NOTION_AGENT_ATTEMPT": "0"},
+                reported_at=t1,
+            )
+            self.assertEqual(tracker.summary(path, t1.timestamp() + 5), "██████░░░░ 65% · 正在验证 pi 协议 · 约剩 4 分钟")
 
 
 class PiLiveProtocolTests(unittest.IsolatedAsyncioTestCase):

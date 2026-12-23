@@ -807,14 +807,13 @@ while True:
         await asyncio.wait_for(started.wait(), 2)
         run, job = next(iter(worker.jobs.values()))
         run_dir = Path(run["run_dir"])
-        event = {
-            "type": "item.completed",
-            "item": {
-                "type": "agent_message",
-                "text": json.dumps({"type": "notion_progress", "percent": 50, "remaining_minutes": 4, "stage": "执行中"}),
-            },
-        }
-        (run_dir / "events.jsonl").write_text(json.dumps(event) + "\n")
+        from notion_agent.progress import write_progress
+        write_progress(
+            50,
+            4,
+            "执行中",
+            env={"NOTION_AGENT_RUN_DIR": str(run_dir), "NOTION_AGENT_RUN_ID": run["id"], "NOTION_AGENT_ATTEMPT": "0"},
+        )
         self.store.db.execute("UPDATE metadata SET value=? WHERE key='comments_since'", ("2026-12-01T00:00:00+00:00",))
         self.notion.incoming_comments = [
             self.make_comment("@codex 补充指令", "live-steer-after-close", created="2026-12-10T10:00:00Z")

@@ -1,15 +1,23 @@
 from __future__ import annotations
 
-from datetime import datetime
+from datetime import datetime, timezone
 import json
 import math
+import os
+from pathlib import Path
+import tempfile
 
 from .errors import RunFailure, format_failure_summary
-from .executors import get_executor
 
 
 PROGRESS_MESSAGE = "notion_progress"
+PROGRESS_FILENAME = "progress.json"
+RUN_DIR_ENV = "NOTION_AGENT_RUN_DIR"
+RUN_ID_ENV = "NOTION_AGENT_RUN_ID"
+RUN_ATTEMPT_ENV = "NOTION_AGENT_ATTEMPT"
+PROGRESS_ENV_VARS = (RUN_DIR_ENV, RUN_ID_ENV, RUN_ATTEMPT_ENV)
 MAX_REPORT_SIZE = 4096
+_UNKNOWN_MINUTES_TOKENS = frozenset({"null", "none", "-", "unknown"})
 
 
 def parse_iso(value):
@@ -191,55 +199,154 @@ def format_progress(report, elapsed):
     return f"{bar} {percent}% · {stage} · {eta}"
 
 
-class ProgressStream:
-    """Read one run's assistant messages from its CLI event log."""
+def parse_percent(raw: str) -> int:
+    text = str(raw).strip()
+    try:
+        value = int(text)
+    except ValueError:
+        raise ValueError("完成百分比必须为 0–99 的整数") from None
+    if not 0 <= value < 100:
+        raise ValueError("完成百分比必须为 0–99 的整数")
+    return value
 
-    def __init__(self, agent):
-        self.executor = get_executor(agent)
-        self.agent = agent
-        self.offset = 0
-        self.partial = ""
-        self.report = None
-        self.received_at = 0
 
-    def read_text(self, text, boundary, current_time):
-        if not isinstance(text, str):
-            text = ""
-        lines = (self.partial + text).split("\n")
-        self.partial = "" if boundary else lines.pop()
-        if len(self.partial) > MAX_REPORT_SIZE:
-            # Keep the rest of an oversized line ineligible until its next newline.
-            self.partial = "…"
-        for line in lines:
-            line = line.strip()
-            if not line.startswith("{") or len(line) > MAX_REPORT_SIZE:
-                continue
-            try:
-                message = json.loads(line)
-            except (ValueError, RecursionError):
-                continue
-            if isinstance(message, dict) and message.get("type") == PROGRESS_MESSAGE:
-                if fields := report_fields(message):
-                    self.report = fields
-                    self.received_at = current_time
+def parse_remaining_minutes(raw: str) -> int | None:
+    text = str(raw).strip()
+    if text.lower() in _UNKNOWN_MINUTES_TOKENS:
+        return None
+    try:
+        value = int(text)
+    except ValueError:
+        raise ValueError("预计剩余分钟必须为 1–1440 的整数，未知请填 null") from None
+    if not 0 < value <= 1440:
+        raise ValueError("预计剩余分钟必须为 1–1440 的整数，未知请填 null")
+    return value
 
-    def read_event(self, event, current_time):
-        self.executor.read_progress_event(self, event, current_time)
 
-    def summary(self, path, current_time):
+def parse_stage(parts: list[str] | tuple[str, ...] | str) -> str:
+    raw = parts if isinstance(parts, str) else " ".join(parts)
+    stage = " ".join(raw.split())[:120]
+    if not stage:
+        raise ValueError("阶段描述不能为空")
+    return stage
+
+
+def _parse_attempt_env(raw: str | None) -> int:
+    text = (raw or "").strip()
+    if not text:
+        return 0
+    try:
+        value = int(text)
+    except ValueError:
+        raise ValueError(f"{RUN_ATTEMPT_ENV} 必须为非负整数") from None
+    if value < 0:
+        raise ValueError(f"{RUN_ATTEMPT_ENV} 必须为非负整数")
+    return value
+
+
+def write_progress(
+    percent: int,
+    remaining_minutes: int | None,
+    stage: str,
+    *,
+    env: dict[str, str] | None = None,
+    reported_at: datetime | None = None,
+) -> Path:
+    """Atomically write progress.json into the current run directory."""
+    source_env = os.environ if env is None else env
+    raw_dir = (source_env.get(RUN_DIR_ENV) or "").strip()
+    run_id = (source_env.get(RUN_ID_ENV) or "").strip()
+    if not raw_dir or not run_id:
+        raise ValueError(f"当前不在调度器运行环境中（缺少 {RUN_DIR_ENV} 或 {RUN_ID_ENV}）")
+    run_dir = Path(raw_dir)
+    if not run_dir.is_absolute():
+        raise ValueError(f"{RUN_DIR_ENV} 必须为绝对路径")
+    if run_dir.is_symlink() or not run_dir.is_dir():
+        raise ValueError(f"运行目录不存在或无效：{run_dir}")
+    attempt = _parse_attempt_env(source_env.get(RUN_ATTEMPT_ENV))
+    fields = report_fields({
+        "percent": percent,
+        "remaining_minutes": remaining_minutes,
+        "stage": stage,
+    })
+    if fields is None:
+        raise ValueError("进度参数无效：百分比需为 0–99，剩余分钟需为 1–1440 或 null，阶段描述不能为空")
+    target = run_dir / PROGRESS_FILENAME
+    if target.is_symlink() or target.is_dir():
+        raise ValueError("progress.json 目标路径异常，拒绝写入")
+    ts = reported_at if isinstance(reported_at, datetime) else datetime.now(timezone.utc)
+    if ts.tzinfo is None:
+        ts = ts.replace(tzinfo=timezone.utc)
+    payload = {
+        "type": PROGRESS_MESSAGE,
+        "run_id": run_id,
+        "attempt": attempt,
+        "percent": fields[0],
+        "remaining_minutes": fields[1],
+        "stage": fields[2],
+        "reported_at": ts.isoformat(),
+    }
+    content = json.dumps(payload, ensure_ascii=False) + "\n"
+    if len(content.encode("utf-8")) > MAX_REPORT_SIZE:
+        raise ValueError("进度记录超过大小限制")
+    fd, tmp_name = tempfile.mkstemp(prefix=".progress.", suffix=".tmp", dir=run_dir)
+    tmp_path = Path(tmp_name)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            handle.write(content)
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.chmod(tmp_path, 0o600)
+        os.replace(tmp_path, target)
+    except BaseException:
         try:
-            with path.open("rb") as events:
-                events.seek(self.offset)
-                while line := events.readline():
-                    if not line.endswith(b"\n"):
-                        break
-                    self.offset += len(line)
-                    try:
-                        event = json.loads(line)
-                    except (ValueError, RecursionError):
-                        continue
-                    if isinstance(event, dict):
-                        self.read_event(event, current_time)
+            tmp_path.unlink(missing_ok=True)
         except OSError:
             pass
+        raise
+    return target
+
+
+class ProgressTracker:
+    """Read one run attempt's atomic progress.json file."""
+
+    def __init__(self, run_id: str, attempt: int = 0):
+        self.run_id = run_id
+        self.attempt = attempt
+        self.report = None
+        self.received_at = 0.0
+
+    def read(self, path: Path):
+        try:
+            if path.is_symlink():
+                return None
+            with path.open("rb") as handle:
+                raw = handle.read(MAX_REPORT_SIZE + 1)
+        except OSError:
+            return None
+        if not raw or len(raw) > MAX_REPORT_SIZE:
+            return None
+        try:
+            message = json.loads(raw.decode("utf-8"))
+        except (UnicodeDecodeError, ValueError, RecursionError):
+            return None
+        if not isinstance(message, dict) or message.get("type") != PROGRESS_MESSAGE:
+            return None
+        if message.get("run_id") != self.run_id:
+            return None
+        msg_attempt = message.get("attempt")
+        if type(msg_attempt) is not int or msg_attempt != self.attempt:
+            return None
+        fields = report_fields(message)
+        if fields is None:
+            return None
+        reported_at = parse_iso(message.get("reported_at"))
+        if reported_at is None:
+            return None
+        return fields, reported_at.timestamp()
+
+    def summary(self, path: Path, current_time: float):
+        parsed = self.read(path)
+        if parsed is not None:
+            self.report, self.received_at = parsed
         return format_progress(self.report, current_time - self.received_at)

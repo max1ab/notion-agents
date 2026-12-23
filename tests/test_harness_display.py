@@ -195,21 +195,15 @@ class HarnessDisplayTests(unittest.IsolatedAsyncioTestCase):
         observed = {}
 
         async def inspect_during_run(config, run, store):
+            from notion_agent.progress import write_progress
             run["phase"] = "running"
             store.put(run)
-            events_path = Path(run["run_dir"]) / "events.jsonl"
-            progress_json = json.dumps({
-                "type": "notion_progress",
-                "percent": 40,
-                "remaining_minutes": 8,
-                "stage": "正在检查边界条件",
-            }, ensure_ascii=False)
-            if run["agent"] == "Codex":
-                event = {"type": "item.completed", "item": {"type": "agent_message", "text": progress_json}}
-            else:
-                event = {"event": "step_update", "step_update": {
-                    "step_type": "agent_response", "text_delta": progress_json, "state": "DONE"}}
-            events_path.write_text(json.dumps(event, ensure_ascii=False) + "\n")
+            write_progress(
+                40,
+                8,
+                "正在检查边界条件",
+                env={"NOTION_AGENT_RUN_DIR": run["run_dir"], "NOTION_AGENT_RUN_ID": run["id"], "NOTION_AGENT_ATTEMPT": "0"},
+            )
             worker.flush_progress()
             observed[run["agent"]] = (
                 value(self.notion.p, "运行摘要"),

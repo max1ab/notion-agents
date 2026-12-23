@@ -4,8 +4,11 @@ import asyncio
 import errno
 import json
 import os
+import shlex
 import signal
 import subprocess
+import sys
+import tempfile
 import time
 from pathlib import Path
 
@@ -19,6 +22,13 @@ from .executors import (
 from .images import ImageError, image_capability_error
 from .live import LiveTurn
 from .permissions import resolve_permission_policy
+from .progress import (
+    PROGRESS_ENV_VARS,
+    PROGRESS_FILENAME,
+    RUN_ATTEMPT_ENV,
+    RUN_DIR_ENV,
+    RUN_ID_ENV,
+)
 
 
 def process_stamp(pid):
@@ -94,18 +104,73 @@ def live_command(
     )
 
 
-def child_environment(config, agent=None, settings=None):
+def ensure_cli_shim(state_dir: Path) -> Path:
+    """Create a local notion-agent CLI shim under state_dir/bin pointing to this worker."""
+    bin_dir = Path(state_dir).expanduser().resolve() / "bin"
+    bin_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
+    shim = bin_dir / "notion-agent"
+    repo_root = str(Path(__file__).resolve().parent.parent)
+    code = (
+        f"import sys; sys.path.insert(0, {repo_root!r}); "
+        "sys.argv[0] = 'notion-agent'; "
+        "from notion_agent.cli import main; raise SystemExit(main())"
+    )
+    content = f"#!/bin/sh\nexec {shlex.quote(sys.executable)} -P -c {shlex.quote(code)} \"$@\"\n"
+    try:
+        if (shim.is_file() and not shim.is_symlink()
+                and shim.read_text(encoding="utf-8") == content
+                and os.access(shim, os.X_OK)):
+            return bin_dir
+    except OSError:
+        pass
+    if shim.is_symlink():
+        shim.unlink()
+    fd, tmp_name = tempfile.mkstemp(prefix=".notion-agent.", suffix=".tmp", dir=bin_dir)
+    tmp_path = Path(tmp_name)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            handle.write(content)
+        os.chmod(tmp_path, 0o700)
+        os.replace(tmp_path, shim)
+    except BaseException:
+        try:
+            tmp_path.unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise
+    return bin_dir
+
+
+def child_environment(config, agent=None, settings=None, *, run=None):
     env = os.environ.copy()
     if agent is not None:
         env.update(get_executor(agent).env_overrides(settings))
-    # New task sessions must not inherit the caller's conversation identity or board secret.
-    for key in (config.token_env, "NOTION_API_TOKEN", *all_scrub_env_vars(), NOTION_AGENT_CONFIG_ENV):
+    # New task sessions must not inherit the caller's conversation identity, board secret, or prior run progress env.
+    for key in (
+        config.token_env,
+        "NOTION_API_TOKEN",
+        *all_scrub_env_vars(),
+        NOTION_AGENT_CONFIG_ENV,
+        *PROGRESS_ENV_VARS,
+    ):
         env.pop(key, None)
     # ntn-agent uses this path to load the same runtime config as the scheduler;
     # it reads the token itself and only passes it to the native ntn process.
     config_path = getattr(config, "path", None)
     if config_path:
         env[NOTION_AGENT_CONFIG_ENV] = str(config_path)
+    if run is not None:
+        run_dir = Path(run["run_dir"]).expanduser().resolve()
+        env[RUN_DIR_ENV] = str(run_dir)
+        env[RUN_ID_ENV] = str(run["id"])
+        env[RUN_ATTEMPT_ENV] = str(int(run.get("execution_retry_attempts") or 0))
+        state_dir = getattr(config, "state_dir", None)
+        if state_dir:
+            bin_dir = str(ensure_cli_shim(Path(state_dir)))
+            existing_path = env.get("PATH", "")
+            path_parts = existing_path.split(os.pathsep) if existing_path else []
+            if not path_parts or path_parts[0] != bin_dir:
+                env["PATH"] = f"{bin_dir}{os.pathsep}{existing_path}" if existing_path else bin_dir
     return env
 
 
@@ -186,12 +251,19 @@ async def execute(config, run, store, *, register_turn=None, on_running=None):
         session_file=session_file,
     )
     executor.prepare_run_dir(run_dir)
+    stale_progress = run_dir / PROGRESS_FILENAME
+    if stale_progress.exists() or stale_progress.is_symlink():
+        try:
+            stale_progress.unlink()
+        except OSError:
+            pass
+    spawn_env = child_environment(config, agent, settings, run=run)
     with (run_dir / "events.jsonl").open("w") as stdout, (run_dir / "stderr.log").open("w") as stderr:
         # Persist the uncertainty window before process creation. Recovery never starts it twice.
         run["phase"] = "spawning"
         store.put(run)
         spawning = asyncio.create_task(asyncio.create_subprocess_exec(
-            *argv, cwd=run["workspace"], env=child_environment(config, agent, settings),
+            *argv, cwd=run["workspace"], env=spawn_env,
             stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE if use_live else stdout,
             stderr=stderr, start_new_session=True, limit=64 * 1024 * 1024))
         cancelled_during_spawn = False

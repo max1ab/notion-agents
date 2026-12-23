@@ -12,6 +12,7 @@ class ProtocolTests(unittest.TestCase):
         for flow in ({"name": "custom"}, {"name": "review"}, {"manual": True}):
             self.assertEqual(protocol_for({"harness": flow}), protocol_for({}))
         self.assertNotIn('"review"', protocol_for({}))
+        self.assertNotIn("notion-agent progress", protocol_for({"updates_issue_status": False}))
         self.assertNotIn("notion_progress", protocol_for({"updates_issue_status": False}))
 
     def test_protocol_in_live_and_batch_commands(self):
@@ -24,8 +25,9 @@ class ProtocolTests(unittest.TestCase):
             (directory / "prompt.txt").write_text("User task")
             instructions = task_instructions(directory)
             self.assertNotIn("User task", instructions)
-            for part in ("Workspace", "Project", "Plugin rules", "task_outcome", "notion_progress"):
+            for part in ("Workspace", "Project", "Plugin rules", "task_outcome", "notion-agent progress"):
                 self.assertEqual(instructions.count(part), 1)
+            self.assertNotIn('"type": "notion_progress"', instructions)
             for agent in ("Codex", "Claude Code"):
                 for launch in (command, live_command):
                     with self.subTest(agent=agent, launch=launch.__name__):

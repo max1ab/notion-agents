@@ -16,6 +16,7 @@ from .delivery import notice_alerts
 from .explain import parse_share_url, run_explain
 from .notion import Notion
 from .permissions import describe_policy, resolve_permission_policy
+from .progress import parse_percent, parse_remaining_minutes, parse_stage, write_progress
 from .runners import process_alive
 from .store import Store, machine_lock
 from .worker import Worker
@@ -44,6 +45,10 @@ def parser():
     service.add_argument("--output", type=Path, default=Path("deploy/generated"))
     explain = sub.add_parser("explain", help="基于本机最近已交付的主 Agent 会话打开只读解释分支")
     explain.add_argument("url", help="Notion 任务卡分享链接")
+    progress = sub.add_parser("progress", help="向当前运行目录原子写入执行进度（无需 Notion 凭据）")
+    progress.add_argument("percent", help="完成百分比（0–99 的整数）")
+    progress.add_argument("remaining_minutes", help="预计剩余分钟（1–1440 的整数，未知填 null）")
+    progress.add_argument("stage", nargs="+", help="当前阶段描述（对用户可见，勿含私密信息）")
     return p
 
 
@@ -68,8 +73,8 @@ def service_files(config, output):
     print(f"服务文件已生成：{output.resolve()}")
 
 
-def main():
-    args = parser().parse_args()
+def main(argv=None):
+    args = parser().parse_args(argv)
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
     if args.action != "explain":
         os.umask(0o077)
@@ -83,6 +88,12 @@ def main():
 
 
 def run(args):
+    if args.action == "progress":
+        percent = parse_percent(args.percent)
+        remaining_minutes = parse_remaining_minutes(args.remaining_minutes)
+        stage = parse_stage(args.stage)
+        write_progress(percent, remaining_minutes, stage)
+        return
     path = args.config.expanduser().resolve()
     if args.action == "init":
         if path.exists():

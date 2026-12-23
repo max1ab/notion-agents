@@ -272,9 +272,6 @@ class ExecutorAdapter:
     def parse_events(self, events: list[dict], stderr_path: Path, *, malformed_events: int = 0) -> dict:
         raise NotImplementedError
 
-    def read_progress_event(self, stream, event: dict, current_time: float) -> None:
-        raise NotImplementedError
-
     def sanitize_log_message(self, message: dict) -> dict:
         return message
 
@@ -476,13 +473,6 @@ class CodexAdapter(ExecutorAdapter):
             "malformed_events": malformed_events,
             "replay_safe": replay_safe,
         }
-
-    def read_progress_event(self, stream, event: dict, current_time: float) -> None:
-        # The App Server bridge normalizes completed messages to the exec format.
-        if event.get("type") == "item.completed":
-            item = event.get("item") or {}
-            if item.get("type") == "agent_message":
-                stream.read_text(item.get("text"), True, current_time)
 
     def handle_server_request(self, turn, message: dict) -> None:
         if "id" not in message:
@@ -796,13 +786,6 @@ class ClaudeCodeAdapter(ExecutorAdapter):
             "replay_safe": replay_safe,
         }
 
-    def read_progress_event(self, stream, event: dict, current_time: float) -> None:
-        if event.get("type") == "assistant" and not event.get("parent_tool_use_id"):
-            message = event.get("message") or {}
-            for block in message.get("content") or ():
-                if isinstance(block, dict) and block.get("type") == "text":
-                    stream.read_text(block.get("text"), True, current_time)
-
     def sanitize_log_message(self, message: dict) -> dict:
         if message.get("type") != "user":
             return message
@@ -956,19 +939,6 @@ class AgyAdapter(ExecutorAdapter):
 
     def parse_events(self, events: list[dict], stderr_path: Path, *, malformed_events: int = 0) -> dict:
         return agy.parse_events(events, stderr_path, malformed_events=malformed_events)
-
-    def read_progress_event(self, stream, event: dict, current_time: float) -> None:
-        if event.get("event") == "step_update":
-            update = event.get("step_update") or {}
-            if update.get("step_type") == "agent_response":
-                stream.read_text(update.get("text_delta"), update.get("state") == "DONE", current_time)
-        elif event.get("method") == "session/update":
-            update = (event.get("params") or {}).get("update") or {}
-            kind = update.get("sessionUpdate")
-            if kind == "agent_message_chunk":
-                stream.read_text((update.get("content") or {}).get("text"), False, current_time)
-            elif kind == "tool_call":
-                stream.read_text("", True, current_time)
 
     def handle_server_request(self, turn, message: dict) -> None:
         if "id" not in message:
@@ -1213,39 +1183,6 @@ class PiAdapter(ExecutorAdapter):
 
     def parse_events(self, events: list[dict], stderr_path: Path, *, malformed_events: int = 0) -> dict:
         return pi.parse_events(events, stderr_path, malformed_events=malformed_events)
-
-    def read_progress_event(self, stream, event: dict, current_time: float) -> None:
-        kind = event.get("type")
-        if kind == "message_start":
-            msg = event.get("message") or {}
-            if isinstance(msg, dict) and msg.get("role") == "assistant":
-                stream._pi_saw_delta = False
-        elif kind == "message_update":
-            ame = event.get("assistantMessageEvent") or {}
-            if not isinstance(ame, dict):
-                return
-            ame_type = ame.get("type")
-            if ame_type == "text_delta":
-                stream._pi_saw_delta = True
-                stream.read_text(ame.get("delta"), False, current_time)
-            elif ame_type == "text_end":
-                stream.read_text("", True, current_time)
-        elif kind == "tool_execution_start":
-            stream.read_text("", True, current_time)
-        elif kind == "message_end":
-            msg = event.get("message") or {}
-            if isinstance(msg, dict) and msg.get("role") == "assistant":
-                if getattr(stream, "_pi_saw_delta", False):
-                    stream.read_text("", True, current_time)
-                else:
-                    content = msg.get("content")
-                    if isinstance(content, str):
-                        stream.read_text(content, True, current_time)
-                    elif isinstance(content, list):
-                        for block in content:
-                            if isinstance(block, dict) and block.get("type") == "text":
-                                stream.read_text(block.get("text"), True, current_time)
-                stream._pi_saw_delta = False
 
     def sanitize_log_message(self, message: dict) -> dict:
         return pi.sanitize_log_message(message)

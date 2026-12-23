@@ -1012,23 +1012,16 @@ class AsyncSchedulerTests(unittest.IsolatedAsyncioTestCase):
         release_runner = asyncio.Event()
         page_read_paused = threading.Event()
         release_page_read = threading.Event()
-        progress_line = json.dumps({
-            "type": "item.completed",
-            "item": {
-                "type": "agent_message",
-                "text": json.dumps({
-                    "type": "notion_progress",
-                    "percent": 50,
-                    "remaining_minutes": 5,
-                    "stage": "正在执行中段步骤",
-                }, ensure_ascii=False),
-            },
-        }, ensure_ascii=False)
-
         async def controlled_runner(config, run, store):
+            from notion_agent.progress import write_progress
             run["phase"] = "running"
             store.put(run)
-            (Path(run["run_dir"]) / "events.jsonl").write_text(progress_line + "\n", encoding="utf-8")
+            write_progress(
+                50,
+                5,
+                "正在执行中段步骤",
+                env={"NOTION_AGENT_RUN_DIR": run["run_dir"], "NOTION_AGENT_RUN_ID": run["id"], "NOTION_AGENT_ATTEMPT": "0"},
+            )
             runner_entered.set()
             await release_runner.wait()
             await self.fast_runner(config, run, store)
@@ -1094,9 +1087,15 @@ class AsyncSchedulerTests(unittest.IsolatedAsyncioTestCase):
         writes_page2: list[tuple[str | None, str]] = []
 
         async def controlled_runner2(config, run, store):
+            from notion_agent.progress import write_progress
             run["phase"] = "running"
             store.put(run)
-            (Path(run["run_dir"]) / "events.jsonl").write_text(progress_line + "\n", encoding="utf-8")
+            write_progress(
+                50,
+                5,
+                "正在执行中段步骤",
+                env={"NOTION_AGENT_RUN_DIR": run["run_dir"], "NOTION_AGENT_RUN_ID": run["id"], "NOTION_AGENT_ATTEMPT": "0"},
+            )
             runner2_entered.set()
             await release_runner2.wait()
             await self.fast_runner(config, run, store)
@@ -1147,23 +1146,16 @@ class AsyncSchedulerTests(unittest.IsolatedAsyncioTestCase):
         progress_update_paused = threading.Event()
         release_progress_update = threading.Event()
         timeline_written = threading.Event()
-        progress_line = json.dumps({
-            "type": "item.completed",
-            "item": {
-                "type": "agent_message",
-                "text": json.dumps({
-                    "type": "notion_progress",
-                    "percent": 70,
-                    "remaining_minutes": 2,
-                    "stage": "进度持锁测试",
-                }, ensure_ascii=False),
-            },
-        }, ensure_ascii=False)
-
         async def controlled_runner(config, run, store):
+            from notion_agent.progress import write_progress
             run["phase"] = "running"
             store.put(run)
-            (Path(run["run_dir"]) / "events.jsonl").write_text(progress_line + "\n", encoding="utf-8")
+            write_progress(
+                70,
+                2,
+                "进度持锁测试",
+                env={"NOTION_AGENT_RUN_DIR": run["run_dir"], "NOTION_AGENT_RUN_ID": run["id"], "NOTION_AGENT_ATTEMPT": "0"},
+            )
             runner_entered.set()
             await release_runner.wait()
             await self.fast_runner(config, run, store)

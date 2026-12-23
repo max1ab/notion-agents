@@ -1,22 +1,20 @@
 """Render scheduler instructions separately from the task and handoff."""
-import json
 
 from .executors import all_executors, find_executor
 from .notion import text_of
-from .progress import PROGRESS_MESSAGE
 from .store import updates_issue_status
 
 
 def protocol_for(run):
     parts = []
     if updates_issue_status(run):
-        example = {"type": PROGRESS_MESSAGE, "percent": 40, "remaining_minutes": 8, "stage": "正在补充集成测试"}
         parts.append(
-            "开始第一项耗时操作前先报一次进度，阶段变化或持续工作约三分钟后再报。"
-            "每次将进度 JSON 单独写一行，随后继续执行下一步操作，无需等待用户回复。调度器会回写进度。例如\n"
-            f"{json.dumps(example, ensure_ascii=False)}\n"
-            "按实际进展估计百分比（整数 0–99）和剩余分钟（整数 1–1440，未知用 null）。"
-            "阶段描述对用户可见，请勿包含私密信息。无法上报时继续工作。"
+            "开始第一项耗时操作前先报一次执行进度，阶段变化或持续工作约三分钟后再报。"
+            "通过终端工具调用本地命令上报，不要在回复正文中输出进度 JSON，例如\n"
+            'notion-agent progress 35 8 "检查代码"\n'
+            "参数依次为百分比（整数 0–99）、预计剩余分钟（整数 1–1440，未知用 null）和阶段描述。"
+            "阶段描述对用户可见，请勿包含私密信息。调度器会读取并回写进度。"
+            "上报后继续执行下一步操作；若命令不可用或上报失败，忽略错误继续执行主任务。"
         )
     parts.append(
         "本轮工作结束或遇到阻塞时，向用户汇报成果、验证结果和未完成项，省略内部标识和日志。"

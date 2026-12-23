@@ -8,9 +8,10 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
 
+from datetime import datetime, timezone
 from notion_agent.images import ImageError
 from notion_agent.live import LiveTurn
-from notion_agent.progress import ProgressStream
+from notion_agent.progress import PROGRESS_FILENAME, ProgressTracker, write_progress
 from notion_agent.runners import parse_events
 from notion_agent.worker import readable_answer, outcome
 
@@ -27,38 +28,53 @@ class Pipe:
 
 
 class LiveTests(unittest.IsolatedAsyncioTestCase):
-    def test_acp_progress_spans_chunks_and_starts_countdown_when_received(self):
-        message = '{"type":"notion_progress","percent":75,"remaining_minutes":3,"stage":"正在复核"}'
-
-        def update(kind, text):
-            return json.dumps({"method": "session/update", "params": {"sessionId": "test", "update": {
-                "sessionUpdate": kind, "content": {"text": text}}}}) + "\n"
-
-        stream = ProgressStream("agy")
+    def test_progress_tracker_reads_progress_json_and_counts_down(self):
+        tracker = ProgressTracker("run-agy-1", attempt=0)
         with tempfile.TemporaryDirectory() as directory:
-            path = Path(directory) / "events.jsonl"
-            partial_event = update("agent_message_chunk", message[20:])
-            path.write_text(update("agent_message_chunk", message[:20]) + partial_event[:40])
-            self.assertIsNone(stream.summary(path, 120))
-            with path.open("a") as events:
-                events.write(partial_event[40:] + update("tool_call", '{"type":"notion_progress","percent":99}'))
-            self.assertEqual(stream.summary(path, 130), "███████░░░ 75% · 正在复核 · 约剩 3 分钟")
-            self.assertEqual(stream.summary(path, 195), "███████░░░ 75% · 正在复核 · 约剩 2 分钟")
+            run_dir = Path(directory)
+            path = run_dir / PROGRESS_FILENAME
+            self.assertIsNone(tracker.summary(path, 120))
+            t0 = datetime(2026, 12, 23, 1, 0, 0, tzinfo=timezone.utc)
+            write_progress(
+                75,
+                3,
+                "正在复核",
+                env={"NOTION_AGENT_RUN_DIR": str(run_dir), "NOTION_AGENT_RUN_ID": "run-agy-1", "NOTION_AGENT_ATTEMPT": "0"},
+                reported_at=t0,
+            )
+            self.assertEqual(tracker.summary(path, t0.timestamp() + 10), "███████░░░ 75% · 正在复核 · 约剩 3 分钟")
+            self.assertEqual(tracker.summary(path, t0.timestamp() + 75), "███████░░░ 75% · 正在复核 · 约剩 2 分钟")
 
-    def test_claude_progress_uses_only_the_main_assistant_text(self):
-        report = '{"type":"notion_progress","percent":60,"remaining_minutes":5,"stage":"正在比对"}'
-        assistant = {"type": "assistant", "message": {"content": [{"type": "text", "text": report}]}}
-        subagent = {**assistant, "parent_tool_use_id": "delegate"}
-        user = {**assistant, "type": "user"}
-        tool = {"type": "assistant", "message": {"content": [{"type": "tool_use", "input": {"text": report}}]}}
-        stream = ProgressStream("Claude Code")
+    def test_progress_tracker_ignores_mismatched_run_or_attempt(self):
+        tracker = ProgressTracker("run-claude-1", attempt=1)
         with tempfile.TemporaryDirectory() as directory:
-            path = Path(directory) / "events.jsonl"
-            path.write_text("".join(json.dumps(event) + "\n" for event in (subagent, user, tool)))
-            self.assertIsNone(stream.summary(path, 120))
-            with path.open("a") as events:
-                events.write(json.dumps(assistant) + "\n")
-            self.assertEqual(stream.summary(path, 130), "██████░░░░ 60% · 正在比对 · 约剩 5 分钟")
+            run_dir = Path(directory)
+            path = run_dir / PROGRESS_FILENAME
+            t0 = datetime(2026, 12, 23, 1, 0, 0, tzinfo=timezone.utc)
+            write_progress(
+                60,
+                5,
+                "错误运行",
+                env={"NOTION_AGENT_RUN_DIR": str(run_dir), "NOTION_AGENT_RUN_ID": "other-run", "NOTION_AGENT_ATTEMPT": "1"},
+                reported_at=t0,
+            )
+            self.assertIsNone(tracker.summary(path, t0.timestamp() + 5))
+            write_progress(
+                60,
+                5,
+                "旧重试进度",
+                env={"NOTION_AGENT_RUN_DIR": str(run_dir), "NOTION_AGENT_RUN_ID": "run-claude-1", "NOTION_AGENT_ATTEMPT": "0"},
+                reported_at=t0,
+            )
+            self.assertIsNone(tracker.summary(path, t0.timestamp() + 5))
+            write_progress(
+                60,
+                5,
+                "正在比对",
+                env={"NOTION_AGENT_RUN_DIR": str(run_dir), "NOTION_AGENT_RUN_ID": "run-claude-1", "NOTION_AGENT_ATTEMPT": "1"},
+                reported_at=t0,
+            )
+            self.assertEqual(tracker.summary(path, t0.timestamp() + 10), "██████░░░░ 60% · 正在比对 · 约剩 5 分钟")
 
     async def asyncSetUp(self):
         self.process = SimpleNamespace(stdin=Pipe(), stdout=asyncio.StreamReader(), returncode=None)

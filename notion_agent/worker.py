@@ -50,8 +50,9 @@ from .notion import (
 from .permissions import resolve_permission_policy
 from .prompt import prompt_for, protocol_for
 from .progress import (
-    ProgressStream,
+    PROGRESS_FILENAME,
     PROGRESS_MESSAGE,
+    ProgressTracker,
     elapsed_seconds,
     format_claim_retry_summary,
     format_claim_summary,
@@ -1884,7 +1885,12 @@ class Worker:
             )
 
     def _archive_attempt_logs(self, run_dir: Path, attempt: int):
-        for name, suffix in (("events.jsonl", ".jsonl"), ("stderr.log", ".log"), ("last-message.txt", ".txt")):
+        for name, suffix in (
+            ("events.jsonl", ".jsonl"),
+            ("stderr.log", ".log"),
+            ("last-message.txt", ".txt"),
+            (PROGRESS_FILENAME, ".json"),
+        ):
             src = run_dir / name
             if src.is_file():
                 stem = name[:-len(suffix)]
@@ -2203,6 +2209,7 @@ class Worker:
                                 "answer", "final_answer", "permission_denied", "side_effects_observed",
                                 "progress_seen", "error_events", "malformed_events", "replay_safe",
                                 "failure", "startup_diagnostic", "pid", "process_stamp",
+                                "last_progress_summary", "progress_retry",
                             ):
                                 run.pop(key, None)
                             run.pop("session_id", None)
@@ -2258,6 +2265,13 @@ class Worker:
             if not self.lifecycle.is_stop_requested(run["id"]):
                 await self.try_deliver_async(run, background=background)
 
+    def _progress_tracker(self, run):
+        attempt = int(run.get("execution_retry_attempts") or 0)
+        tracker = self.progress_streams.get(run["id"])
+        if tracker is None or tracker.attempt != attempt:
+            tracker = self.progress_streams[run["id"]] = ProgressTracker(run["id"], attempt=attempt)
+        return tracker
+
     def flush_progress(self):
         current_dt = datetime.now(timezone.utc)
         current_time = current_dt.timestamp()
@@ -2269,11 +2283,9 @@ class Worker:
             latest = self.store.latest_status_run(run["page_id"])
             if not latest or latest["id"] != run["id"]:
                 continue
-            stream = self.progress_streams.get(run["id"])
-            if stream is None:
-                stream = self.progress_streams[run["id"]] = ProgressStream(run["agent"])
+            tracker = self._progress_tracker(run)
             summary = format_running_progress_summary(
-                run, stream.summary(Path(run["run_dir"]) / "events.jsonl", current_time)
+                run, tracker.summary(Path(run["run_dir"]) / PROGRESS_FILENAME, current_time)
             )
             if summary is None or summary == run.get("last_progress_summary"):
                 continue
@@ -2319,10 +2331,10 @@ class Worker:
         async def sync_one(run, task):
             if not still_running(run, task):
                 return
-            stream = self.progress_streams.get(run["id"])
-            if stream is None:
-                stream = self.progress_streams[run["id"]] = ProgressStream(run["agent"])
-            raw_summary = await asyncio.to_thread(stream.summary, Path(run["run_dir"]) / "events.jsonl", current_time)
+            tracker = self._progress_tracker(run)
+            raw_summary = await asyncio.to_thread(
+                tracker.summary, Path(run["run_dir"]) / PROGRESS_FILENAME, current_time
+            )
             summary = format_running_progress_summary(run, raw_summary)
             if summary is None or summary == run.get("last_progress_summary"):
                 return

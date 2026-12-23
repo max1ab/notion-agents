@@ -1038,19 +1038,27 @@ class WorkerTests(unittest.IsolatedAsyncioTestCase):
             run_dir = Path(run["run_dir"])
             prompt = (run_dir / "prompt.txt").read_text()
             self.assertNotIn("notion_progress", prompt)
+            self.assertNotIn("notion-agent progress", prompt)
             self.assertNotIn("task_outcome", prompt)
-            self.assertIn('"type": "notion_progress"', task_instructions(run_dir))
+            self.assertIn('notion-agent progress 35 8 "检查代码"', task_instructions(run_dir))
             self.assertNotIn("progress.json", prompt)
 
-            def report(percent, minutes, stage):
-                message = {"type": "notion_progress", "percent": percent, "remaining_minutes": minutes, "stage": stage}
-                event = {"type": "item.completed", "item": {"type": "agent_message", "text": json.dumps(message)}}
-                with (run_dir / "events.jsonl").open("a") as stream:
-                    stream.write(json.dumps(event) + "\n")
+            def report(percent, minutes, stage, at):
+                payload = {
+                    "type": "notion_progress",
+                    "run_id": run["id"],
+                    "attempt": 0,
+                    "percent": percent,
+                    "remaining_minutes": minutes,
+                    "stage": stage,
+                    "reported_at": at.isoformat(),
+                }
+                (run_dir / "progress.json").write_text(json.dumps(payload, ensure_ascii=False) + "\n")
 
             with patch("notion_agent.worker.datetime", wraps=datetime) as clock:
-                clock.now.return_value = datetime.fromisoformat("2026-12-04T01:00:00+00:00")
-                report(40, 8, "正在验收")
+                t0 = datetime.fromisoformat("2026-12-04T01:00:00+00:00")
+                clock.now.return_value = t0
+                report(40, 8, "正在验收", t0)
                 worker.flush_progress()
                 self.assertEqual(self.notion.writes[-1], (None, None, "████░░░░░░ 40% · 正在验收 · 约剩 8 分钟"))
                 before = len(self.notion.writes)
@@ -1061,15 +1069,16 @@ class WorkerTests(unittest.IsolatedAsyncioTestCase):
                 worker.flush_progress()
                 self.assertEqual(self.notion.writes[-1][2], "████░░░░░░ 40% · 正在验收 · 约剩 6 分钟")
 
-                clock.now.return_value = datetime.fromisoformat("2026-12-04T01:10:00+00:00")
+                t_late = datetime.fromisoformat("2026-12-04T01:10:00+00:00")
+                clock.now.return_value = t_late
                 worker.flush_progress()
                 self.assertIn("已超出预计时间（估计待更新）", self.notion.writes[-1][2])
                 before = len(self.notion.writes)
-                report(110, 2, "无效报告")
+                report(110, 2, "无效报告", t_late)
                 worker.flush_progress()
                 self.assertEqual(len(self.notion.writes), before)
 
-                report(70, 3, "正在复核")
+                report(70, 3, "正在复核", t_late)
                 self.notion.update(run["page_id"], status="放弃")
                 before = len(self.notion.writes)
                 worker.flush_progress()
@@ -1129,24 +1138,29 @@ class WorkerTests(unittest.IsolatedAsyncioTestCase):
             path = Path(run["run_dir"])
             prompt = (path / "prompt.txt").read_text()
             self.assertNotIn("notion_progress", prompt)
+            self.assertNotIn("notion-agent progress", prompt)
             self.assertNotIn("task_outcome", prompt)
-            self.assertIn('"type": "notion_progress"', task_instructions(path))
+            self.assertIn('notion-agent progress 35 8 "检查代码"', task_instructions(path))
             self.assertNotIn("progress.json", prompt)
             events = path / "events.jsonl"
             with events.open("w") as stream:
                 tool = {"step_type": "tool", "text_delta": report + "\n"}
-                first = {"step_type": "agent_response", "state": "ACTIVE", "text_delta": report[:22]}
+                first = {"step_type": "agent_response", "state": "ACTIVE", "text_delta": report}
                 for event in (tool, first):
                     stream.write(json.dumps({"event": "step_update", "step_update": event}) + "\n")
             before = len(self.notion.writes)
             worker.flush_progress()
             self.assertEqual(len(self.notion.writes), before)
-            second = {"step_type": "agent_response", "state": "DONE", "text_delta": report[22:]}
-            with events.open("a") as stream:
-                stream.write(json.dumps({"event": "step_update", "step_update": second}) + "\n")
+            from notion_agent.progress import write_progress
+            write_progress(
+                50,
+                4,
+                "已读完台账",
+                env={"NOTION_AGENT_RUN_DIR": str(path), "NOTION_AGENT_RUN_ID": run["id"], "NOTION_AGENT_ATTEMPT": "0"},
+            )
             worker.flush_progress()
             self.assertEqual(self.notion.writes[-1][2], "█████░░░░░ 50% · 已读完台账 · 约剩 4 分钟")
-            self.assertFalse((path / "progress.json").exists())
+            self.assertTrue((path / "progress.json").is_file())
             before = len(self.notion.writes)
             worker.flush_progress()
             self.assertEqual(len(self.notion.writes), before)
@@ -1187,10 +1201,10 @@ if "--conversation" in args:
     assert args[args.index("--conversation") + 1] == sid
     assert "本次用户评论" in prompt and "@AGY 继续验证" in prompt
     assert "调度器协议" not in prompt and "工作空间使用说明" not in prompt
-    assert "notion_progress" not in prompt and "测试任务正文" not in prompt
+    assert "notion-agent progress" not in prompt and "测试任务正文" not in prompt
     answer = "续聊结果"
 else:
-    assert prompt.count("notion_progress") == prompt.count("task_outcome") == 1
+    assert prompt.count("notion-agent progress") == prompt.count("task_outcome") == 1
     assert prompt.index("调度器协议") < prompt.index("本次任务与评论") < prompt.rindex("测试任务正文")
     for section in ["工作空间使用说明", "本项目指令", "项目指令", "测试任务正文"]:
         assert section in prompt and all(section not in arg for arg in args)
@@ -4101,10 +4115,14 @@ sys.exit(1)
                 self.assertEqual(value(self.notion.p, "运行摘要"),
                                  "Codex 正在处理这个任务 · 接单等待 6 分钟（接单重试 2 次）")
 
-                report = {"type": "notion_progress", "percent": 40, "remaining_minutes": 5, "stage": "正在定位原因"}
-                event = {"type": "item.completed", "item": {"type": "agent_message", "text": json.dumps(report)}}
-                with (Path(run["run_dir"]) / "events.jsonl").open("a") as stream:
-                    stream.write(json.dumps(event) + "\n")
+                from notion_agent.progress import write_progress
+                write_progress(
+                    40,
+                    5,
+                    "正在定位原因",
+                    env={"NOTION_AGENT_RUN_DIR": run["run_dir"], "NOTION_AGENT_RUN_ID": run["id"], "NOTION_AGENT_ATTEMPT": "0"},
+                    reported_at=clock.now.return_value,
+                )
                 worker.flush_progress()
                 self.assertEqual(
                     value(self.notion.p, "运行摘要"),
@@ -4281,10 +4299,14 @@ sys.exit(1)
             if worker.claim_notice_task is not None:
                 await worker.claim_notice_task
 
-            report = {"type": "notion_progress", "percent": 40, "remaining_minutes": 5, "stage": "正在实现功能"}
-            event = {"type": "item.completed", "item": {"type": "agent_message", "text": json.dumps(report)}}
-            with (Path(run["run_dir"]) / "events.jsonl").open("a") as stream:
-                stream.write(json.dumps(event) + "\n")
+            from notion_agent.progress import write_progress
+            write_progress(
+                40,
+                5,
+                "正在实现功能",
+                env={"NOTION_AGENT_RUN_DIR": run["run_dir"], "NOTION_AGENT_RUN_ID": run["id"], "NOTION_AGENT_ATTEMPT": "0"},
+                reported_at=clock.now.return_value,
+            )
             worker.flush_progress()
             self.assertEqual(value(self.notion.p, "运行摘要"), "████░░░░░░ 40% · 正在实现功能 · 约剩 5 分钟")
 
@@ -4467,10 +4489,13 @@ sys.exit(1)
             return original_update(page_id, status=status, run_id=run_id, summary=summary)
 
         try:
-            report = {"type": "notion_progress", "percent": 50, "remaining_minutes": 4, "stage": "正在回归验证"}
-            event = {"type": "item.completed", "item": {"type": "agent_message", "text": json.dumps(report)}}
-            with (Path(run["run_dir"]) / "events.jsonl").open("a") as stream:
-                stream.write(json.dumps(event) + "\n")
+            from notion_agent.progress import write_progress
+            write_progress(
+                50,
+                4,
+                "正在回归验证",
+                env={"NOTION_AGENT_RUN_DIR": run["run_dir"], "NOTION_AGENT_RUN_ID": run["id"], "NOTION_AGENT_ATTEMPT": "0"},
+            )
             self.notion.update = flaky_update
             worker.flush_progress()
             saved = self.store.get(run["id"])
