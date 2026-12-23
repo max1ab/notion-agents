@@ -9,6 +9,7 @@ import subprocess
 import time
 from pathlib import Path
 
+from .config import NOTION_AGENT_CONFIG_ENV
 from .executors import (
     all_scrub_env_vars,
     codex_app_server_args,
@@ -98,8 +99,13 @@ def child_environment(config, agent=None, settings=None):
     if agent is not None:
         env.update(get_executor(agent).env_overrides(settings))
     # New task sessions must not inherit the caller's conversation identity or board secret.
-    for key in (config.token_env, *all_scrub_env_vars()):
+    for key in (config.token_env, "NOTION_API_TOKEN", *all_scrub_env_vars(), NOTION_AGENT_CONFIG_ENV):
         env.pop(key, None)
+    # ntn-agent uses this path to load the same runtime config as the scheduler;
+    # it reads the token itself and only passes it to the native ntn process.
+    config_path = getattr(config, "path", None)
+    if config_path:
+        env[NOTION_AGENT_CONFIG_ENV] = str(config_path)
     return env
 
 

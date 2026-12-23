@@ -15,7 +15,19 @@
 
 Python 3.11+，Mac / Linux，使用标准库直接访问官方 Notion API，无运行时第三方依赖。默认 30 秒轮询。任务默认直接在项目目录执行，Git 项目可以启用 worktree 来并行处理同项目的多张卡。CLI 和用户登录沿用本机环境。
 
-[看板操作 Skill](skills/notion-board/SKILL.md) 介绍如何用 Notion 工具或 `ntn` 查任务、写草稿、派单和续聊。将 `skills/notion-board` 目录链接到 Agent 的技能目录，可在其他项目中使用。
+### 在任意项目目录使用调度器的 Notion 连接
+
+一次性安装轻量的 `ntn-agent`，并指向调度器运行配置。调度器派出的 Agent 会自动获得配置路径；手动打开的 Agent 也可从任意项目目录使用。它只把配置凭证注入原生 `ntn` 进程，不修改个人 `ntn` 登录状态。
+
+```sh
+python3 -m pip install --user /path/to/notion-agent-server
+export NOTION_AGENT_CONFIG=/path/to/notion-agent-server/config.toml
+ntn-agent api /v1/users/me
+```
+
+确保原生 `ntn` 在 `PATH` 中。`ntn-agent` 仅支持 `api`、`pages`、`datasources`、`files` 的看板和文档操作。凭据只取服务的 `env_file`（默认 `.env`）或已配置的 `token_file`，忽略调用会话中的令牌。文件未提供凭据时直接报错，不回退个人登录。调度器自身仍优先使用环境变量。
+
+[看板操作 Skill](skills/notion-board/SKILL.md) 介绍如何用 Notion 工具或 `ntn-agent` 查任务、写草稿、派单和续聊。将 `skills/notion-board` 目录链接到 Agent 的技能目录，可在其他项目中使用。
 
 ## 快速开始
 
