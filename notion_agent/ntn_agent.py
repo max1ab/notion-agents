@@ -101,6 +101,10 @@ def _native_environment(token: str, token_env: str) -> dict[str, str]:
         "NOTION_API_BASE_URL": NTN_API_BASE_URL,
         "NOTION_API_DOCS_BASE_URL": NTN_API_DOCS_BASE_URL,
         "NOTION_API_TOKEN": token,
+        # Never let native ntn start a caller-controlled editor with the token.
+        # Empty values make ntn fail instead of falling back to vi.
+        "VISUAL": "",
+        "EDITOR": "",
     })
     return env
 
