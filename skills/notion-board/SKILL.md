@@ -1,6 +1,6 @@
 ---
 name: notion-board
-description: 使用 notion-agents 的 Notion 任务看板查进展、创建 Issue 或子任务、派给 Codex / Claude Code / agy / pi、评论续聊和验收。适用于从本地会话操作任务看板或接收调度器派单。普通 Notion 文档编辑无需此 Skill。
+description: 使用 notion-agents 的 Notion 任务看板查进展、创建 Issue 或子任务、派给 Codex / Claude Code / agy / pi、评论续聊、等待本机交付与验收。适用于从本地会话操作任务看板、监测本机任务结果或接收调度器派单。普通 Notion 文档编辑无需此 Skill。
 ---
 
 # Notion 任务看板
@@ -68,6 +68,25 @@ ntn-agent api "/v1/pages/$CARD" -X PATCH 'properties[状态][status][name]=待�
 ntn-agent api /v1/comments -X POST "parent[page_id]=$CARD" \
   'rich_text[0][text][content]=@agy 请只读复核上轮改动，报告影响交付的问题和证据。'
 ```
+
+## 等待本机交付
+
+当用户要求“监测一下 / 盯着任务 / 完成后告诉我”，或需要让来源 Agent 在当前会话中等待本机一轮结果时，优先使用只读的 `notion-agent wait`（不要自己循环 `sleep` + `ntn-agent` 轮询）；它不修改 Notion、不创建 SQLite 表，也不触发新的 Agent 轮次：
+
+```sh
+notion-agent wait "$CARD_URL" --comment "$COMMENT_ID"
+```
+
+如需指定配置，可在命令前加 `--config /绝对路径/config.toml`（未传时自动按 `NOTION_AGENT_CONFIG` → `~/.config/notion-agent/config.toml` → `./config.toml` 查找）。
+
+- **尽量后台运行**：在支持后台任务的会话（如 `agy`、`Claude Code`）中，应把 `notion-agent wait` 放到后台运行并先回复用户，避免前台阻塞对话；需同时监测多条 Issue 时，可并行启动多个后台 `wait`（每条一个）。
+- **优先传精确锚点（防旧结果误触发）**：
+  - `--comment COMMENT_ID`：发 `@Agent` 评论后取返回中的评论 ID，适合评论派单或续聊；
+  - `--after-run RUN_ID`：改「待办」派单前先读卡片原有「最近运行 ID」传入（无历史运行时可省略）；
+  - `--run RUN_ID`：精确等待已知运行；已交付时立即返回。
+- **退出后处理**：默认等待本轮最终交付（`待我验收` 或 `需处理`），忽略接单、进度和交付重试。命令输出单行 JSON：退出码 `0` 时再读卡片正文「对话记录」向用户汇报结果；退出码 `3` 表示本地进入 `hold` 或任务卡关闭，直接说明原因；退出码 `124` 表示超时（默认 30 分钟，`--timeout 0` 不限时）。
+
+命令只读取当前机器的 `.state/runs.sqlite3`，不跨机器监测，也不直接唤醒 GUI 窗口。卡片刚重新打开但本地调度器尚未扫描时，历史关闭标记可能仍使命令提前退出；请等待下一次扫描后重试。
 
 ## 确认结果
 
