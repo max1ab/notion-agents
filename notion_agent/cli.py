@@ -11,9 +11,10 @@ import sys
 import tomllib
 from pathlib import Path
 
-from .config import initial, load, save
+from .config import NOTION_AGENT_CONFIG_ENV, initial, load, save
 from .delivery import notice_alerts
 from .explain import parse_share_url, run_explain
+from .wait import parse_issue_ref, wait_for_delivery
 from .notion import Notion
 from .permissions import describe_policy, resolve_permission_policy
 from .progress import parse_percent, parse_remaining_minutes, parse_stage, write_progress
@@ -24,7 +25,7 @@ from .worker import Worker
 
 def parser():
     p = argparse.ArgumentParser(description="Notion 本机 Agent 接单服务")
-    p.add_argument("--config", type=Path, default=Path("config.toml"))
+    p.add_argument("--config", default=None)
     sub = p.add_subparsers(dest="action", required=True)
     sub.add_parser("init", help="生成本机配置，不启动服务")
     for name in ("doctor", "register", "dry-run", "once", "run", "status"):
@@ -45,11 +46,34 @@ def parser():
     service.add_argument("--output", type=Path, default=Path("deploy/generated"))
     explain = sub.add_parser("explain", help="基于本机最近已交付的主 Agent 会话打开只读解释分支")
     explain.add_argument("url", help="Notion 任务卡分享链接")
+    wait = sub.add_parser("wait", help="只读等待本机任务卡的一轮最终交付")
+    wait.add_argument("issue", help="Notion 任务卡分享链接或页面 ID")
+    wait.add_argument("--run", dest="run_id", help="精确等待指定运行")
+    wait.add_argument("--comment", dest="comment_id", help="等待指定评论触发的运行")
+    wait.add_argument("--after-run", dest="after_run_id", help="等待指定运行之后的下一轮交付")
+    wait.add_argument("--timeout", type=float, default=1800, help="超时秒数；0 表示不限时（默认 1800）")
+    wait.add_argument("--interval", type=float, default=2, help="轮询间隔秒数（默认 2）")
     progress = sub.add_parser("progress", help="向当前运行目录原子写入执行进度（无需 Notion 凭据）")
     progress.add_argument("percent", help="完成百分比（0–99 的整数）")
     progress.add_argument("remaining_minutes", help="预计剩余分钟（1–1440 的整数，未知填 null）")
     progress.add_argument("stage", nargs="+", help="当前阶段描述（对用户可见，勿含私密信息）")
     return p
+
+
+def resolve_config_path(args):
+    if args.config is not None:
+        raw = str(args.config).strip()
+        if not raw:
+            raise ValueError("--config 不能为空")
+        return Path(raw).expanduser().resolve()
+    if args.action == "wait":
+        configured = os.environ.get(NOTION_AGENT_CONFIG_ENV, "").strip()
+        if configured:
+            return Path(configured).expanduser().resolve()
+        home = Path("~/.config/notion-agent/config.toml").expanduser()
+        if home.is_file():
+            return home.resolve()
+    return Path("config.toml").resolve()
 
 
 def service_files(config, output):
@@ -94,7 +118,7 @@ def run(args):
         stage = parse_stage(args.stage)
         write_progress(percent, remaining_minutes, stage)
         return
-    path = args.config.expanduser().resolve()
+    path = resolve_config_path(args)
     if args.action == "init":
         if path.exists():
             raise ValueError("配置已存在，不覆盖")
@@ -133,6 +157,21 @@ def run(args):
         return
     if args.action == "service-files":
         service_files(config, args.output)
+        return
+    if args.action == "wait":
+        page_id = parse_issue_ref(args.issue)
+        result = wait_for_delivery(
+            config.state_dir,
+            page_id,
+            run_id=args.run_id,
+            comment_id=args.comment_id,
+            after_run_id=args.after_run_id,
+            timeout=args.timeout,
+            interval=args.interval,
+        )
+        print(json.dumps(result.payload, ensure_ascii=False))
+        if result.code:
+            raise SystemExit(result.code)
         return
     store = Store(config.state_dir)
     if args.action == "status":
