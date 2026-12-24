@@ -95,6 +95,53 @@ class AsyncSchedulerTests(unittest.IsolatedAsyncioTestCase):
             answer='已完成。\n{"task_outcome":"ready_for_review","tests":"通过","limitations":"无"}',
         )
 
+    async def test_completed_background_card_followup_claims_queued_comment_without_poll(self):
+        started = asyncio.Event()
+        release = asyncio.Event()
+
+        async def runner(config, run, store):
+            started.set()
+            await release.wait()
+            await self.fast_runner(config, run, store)
+
+        worker = Worker(self.config, self.notion, self.store, runner)
+        self.store.db.execute(
+            "UPDATE metadata SET value=? WHERE key='comments_since'",
+            ((datetime.now(timezone.utc) - timedelta(minutes=1)).isoformat(),),
+        )
+        self.store.db.commit()
+        await worker.scan(background=True)
+        await asyncio.wait_for(started.wait(), 2)
+        first_job = next(iter(worker.jobs.values()))[1]
+        queued = self.make_comment(
+            "@claude 交付后立即检查",
+            "queued-after-complete",
+            created=(datetime.now(timezone.utc) - timedelta(seconds=1)).isoformat(),
+        )
+        self.notion.incoming_comments = [queued]
+        release.set()
+        await first_job
+        await worker.wait_for_background_tasks()
+        followup_jobs = [job for _, job in list(worker.jobs.values())]
+        if followup_jobs:
+            await asyncio.gather(*followup_jobs)
+        await worker.wait_for_background_tasks()
+
+        self.assertEqual([run["agent"] for run in self.store.history("page-1")], ["Codex", "Claude Code"])
+        self.assertTrue(self.store.triggered("page-1", queued["id"], "Claude Code"))
+
+    async def test_followup_skips_card_rerouted_off_this_machine_without_comment_problem(self):
+        worker = Worker(self.config, self.notion, self.store, self.fast_runner)
+        await worker.scan()
+        run = self.store.latest("page-1")
+        self.notion.p["properties"]["项目"] = {"type": "select", "select": {"name": "other-project"}}
+        self.notion.incoming_comments = [self.make_comment("@claude 不应接单", "off-machine")]
+
+        await worker._run_card_followup("page-1", run["id"])
+
+        self.assertFalse(any("暂未接单" in text for text in self.notion.comments.values()))
+        self.assertEqual(len(self.store.history("page-1")), 1)
+
     async def test_slow_earlier_card_comment_read_does_not_delay_later_comment_or_todo_card(self):
         self.add_card("page-2", "proj-b", status="待我验收", title="评论触发快卡")
         self.add_card("page-3", "proj-c", status="待办", title="待办快卡")
