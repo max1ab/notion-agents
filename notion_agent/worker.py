@@ -361,6 +361,9 @@ class Worker:
         self._claim_sem = asyncio.Semaphore(CLAIM_CONCURRENCY)
         self._delivery_sem = asyncio.Semaphore(DELIVERY_CONCURRENCY)
         self._queue_wait_since = {}
+        self._followup_tasks: dict[str, asyncio.Task] = {}
+        self._followup_requests: dict[str, str] = {}
+        self._stopping = False
         self._run_monotonics = {}
         self.delivery = Delivery(
             self,
@@ -670,6 +673,14 @@ class Worker:
         self.progress_streams.pop(run_id, None)
         if not task.cancelled() and (error := task.exception()) is not None:
             log.error("运行 %s 等待恢复：%s: %s", run_id, type(error).__name__, error)
+
+    def _page_belongs_to_worker(self, page):
+        """Return whether a page is routed to this machine and a registered project."""
+        relation = page.get("properties", {}).get("项目", {}).get("type") == "relation"
+        if not relation and value(page, "执行机器") != self.config.machine_id:
+            return False
+        project = self.config.projects.get(project_key(page))
+        return bool(project and project.get("machine_id", self.config.machine_id) == self.config.machine_id)
 
     def candidate(self, page, trigger_agent=None):
         # Checked first: a human edit to a waiting issue must never be rejected back to draft.
@@ -1164,7 +1175,81 @@ class Worker:
         return self.delivery.try_deliver(run)
 
     async def try_deliver_async(self, run, *, initial_page=None, background=False):
-        return await self.delivery.try_deliver_async(run, initial_page=initial_page, background=background)
+        delivering = run.get("phase") == "delivering"
+        await self.delivery.try_deliver_async(run, initial_page=initial_page, background=background)
+        if background and delivering and run.get("phase") == "complete" and run.get("delivered_at"):
+            self._on_run_settled(run)
+
+    def _on_run_settled(self, run):
+        """Coalesce requests per card, retaining a new completion during a fast handoff."""
+        if self._stopping:
+            return
+        page_id = run["page_id"]
+        self._followup_requests[page_id] = run["id"]
+        existing = self._followup_tasks.get(page_id)
+        if existing is not None and not existing.done():
+            return
+
+        async def drain():
+            run_id = None
+            try:
+                while not self._stopping:
+                    run_id = self._followup_requests.get(page_id)
+                    if run_id is None:
+                        return
+                    try:
+                        await self._run_card_followup(page_id, run_id)
+                    except sqlite3.ProgrammingError as error:
+                        if "closed database" in str(error).lower():
+                            return
+                        log.warning("任务 %s 定向跟进失败：%s: %s", page_id, type(error).__name__, error)
+                    except Exception as error:
+                        log.warning("任务 %s 定向跟进失败，交由常规扫描兜底：%s: %s", page_id, type(error).__name__, error)
+                    if self._followup_requests.get(page_id) == run_id:
+                        break
+            except asyncio.CancelledError:
+                raise
+            finally:
+                if run_id is not None and self._followup_requests.get(page_id) == run_id:
+                    self._followup_requests.pop(page_id, None)
+                if self._followup_tasks.get(page_id) is asyncio.current_task():
+                    self._followup_tasks.pop(page_id, None)
+
+        self._followup_tasks[page_id] = asyncio.create_task(drain())
+
+    async def _run_card_followup(self, page_id, run_id):
+        # Wait for this run's owner to unregister without busy-spinning. A normal
+        # board scan already owns the card while it is reading/claiming it, so let
+        # that scan finish and keep the regular polling pass as the fallback.
+        owners = []
+        if entry := self.jobs.get(run_id):
+            owners.append(entry[1])
+        if delivery := self.deliveries.get(run_id):
+            owners.append(delivery)
+        for owner in owners:
+            if not owner.done():
+                await asyncio.gather(asyncio.shield(owner), return_exceptions=True)
+        await asyncio.sleep(0)
+        if self._stopping or page_id in self._claiming_pages or page_id in self._reading_comment_pages:
+            return
+        if self.lifecycle.is_closed(page_id):
+            return
+        latest = self.store.latest(page_id)
+        if not latest or latest["id"] != run_id:
+            return
+        page = await asyncio.to_thread(self.notion.page, page_id)
+        effective = await asyncio.to_thread(self.effective_page, page)
+        if self.foreign_child_project(effective) or not self._page_belongs_to_worker(effective):
+            return
+        for active in self.store.all(active=True):
+            if await self._guards_machine_async(active):
+                return
+
+        # Use the normal read/reserve/claim path, without querying the board or
+        # dispatching a new todo. Only an actual claim needs fresh project data.
+        scan_id = f"followup-{uuid.uuid4().hex[:12]}"
+        with timing_scope(scan_id=scan_id, page_id=page_id, phase="followup"):
+            await self.scan_comments([page], background=True, scan_id=scan_id)
 
     def complete(self, run, *, delivered_at=None, reply_notice=False):
         return self.delivery.complete(run, delivered_at=delivered_at, reply_notice=reply_notice)
@@ -2414,13 +2499,14 @@ class Worker:
             return False
         return True
 
+    def _background_tasks(self):
+        return [task for task in (self.stats_task, self.steer_notice_task, *self.deliveries.values(),
+                                  *self._followup_tasks.values(), *self.delivery.pending_tasks())
+                if task is not None and not task.done()]
+
     async def wait_for_background_tasks(self):
-        await self.delivery.wait_for_notices()
-        pending = [
-            task for task in (self.stats_task, self.steer_notice_task, *self.deliveries.values())
-            if task is not None and not task.done()
-        ]
-        if pending:
+        # A retry can finish delivery and enqueue a follow-up while we wait.
+        while pending := self._background_tasks():
             await asyncio.gather(*pending, return_exceptions=True)
 
     async def scan(self, dry_run=False, *, background=False):
@@ -3223,6 +3309,12 @@ class Worker:
         effective_since = max(since, reopen_cutoff) if reopen_cutoff else since
         comments = list(comments)
         sent_ids = self.store.sent_comment_ids(page["id"])
+        # A just-finished turn can still have unclassified supplements. Resolve
+        # them under the same card claim guard in both polling and follow-up scans.
+        if background:
+            for item in self.store.steers(page["id"]):
+                if item["status"] in ("pending", "sending") and item["run_id"] not in self.jobs:
+                    await asyncio.to_thread(self.recover_steer, item)
         steers = {(item["comment"]["id"], item["agent"]): item for item in self.store.steers(page["id"])}
         visible_ids = {comment["id"] for comment in comments}
         saved_followups = {item["comment"]["id"]: item["comment"] for item in steers.values()
@@ -3482,6 +3574,7 @@ class Worker:
     async def serve(self):
         log.info("服务启动：机器 %s，每 %s 秒扫描一次", self.config.machine_id, self.config.poll_seconds)
         failures = 0
+        self._stopping = False
         progress_job = asyncio.create_task(self.publish_progress())
         try:
             while True:
@@ -3504,11 +3597,11 @@ class Worker:
                     log.error("扫描失败，%s 秒后重试：%s: %s", delay, type(error).__name__, error)
                 await asyncio.sleep(delay)
         finally:
-            extra_tasks = [
-                task for task in (self.stats_task, self.steer_notice_task, *self.deliveries.values())
-                if task is not None
-            ]
-            jobs = [progress_job, *(job for _, job in self.jobs.values()), *extra_tasks, *self.delivery.pending_tasks()]
+            self._stopping = True
+            self._followup_requests.clear()
+            jobs = [progress_job, *(job for _, job in self.jobs.values()), *self._background_tasks()]
             for job in jobs:
                 job.cancel()
             await asyncio.gather(*jobs, return_exceptions=True)
+            self._followup_tasks.clear()
+            self._followup_requests.clear()

@@ -859,6 +859,12 @@ class WorkerTests(unittest.IsolatedAsyncioTestCase):
         jobs = [job for _, job in bg_worker.jobs.values()]
         release.set()
         await asyncio.gather(*jobs)
+        for _ in range(3):
+            await bg_worker.wait_for_background_tasks()
+            extra_jobs = [job for _, job in list(bg_worker.jobs.values()) if not job.done()]
+            if not extra_jobs:
+                break
+            await asyncio.gather(*extra_jobs)
         if bg_worker.claim_notice_task:
             await bg_worker.claim_notice_task
         del self.notion.extra_pages["page-1b"]
@@ -898,6 +904,12 @@ class WorkerTests(unittest.IsolatedAsyncioTestCase):
         jobs = [job for _, job in bg_worker.jobs.values()]
         release3.set()
         await asyncio.gather(*jobs)
+        for _ in range(3):
+            await bg_worker.wait_for_background_tasks()
+            extra_jobs = [job for _, job in list(bg_worker.jobs.values()) if not job.done()]
+            if not extra_jobs:
+                break
+            await asyncio.gather(*extra_jobs)
         if bg_worker.claim_notice_task:
             await bg_worker.claim_notice_task
         del self.notion.extra_pages["page-5"]
