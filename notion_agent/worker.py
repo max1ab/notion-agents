@@ -87,6 +87,7 @@ TRANSIENT_BACKOFF_CAP_SECONDS = 60
 EXECUTION_RETRY_DELAYS = (5, 15)
 RETRY_VERIFY_DELAYS = (5, 15)
 RETRY_VERIFY_UNKNOWN = "__retry_verify_unknown__"
+CLAIM_UPDATE_FAILURE = "更新 Notion 接单状态"
 
 
 def next_poll_delay(poll_seconds, elapsed):
@@ -378,6 +379,7 @@ class Worker:
             notion,
             store,
             self.jobs,
+            in_flight_claims=self._in_flight_claims,
             clock=lambda: datetime.now(timezone.utc),
             is_process_alive=lambda run: process_alive(run),
         )
@@ -940,6 +942,41 @@ class Worker:
         task.add_done_callback(cleanup)
         return task
 
+    def _reconcile_claim_page(self, run, page):
+        if value(page, "最近运行 ID") == run["id"]:
+            self.store.clear_network_retry("card", run["page_id"])
+            return "confirmed"
+        self.store.rollback_claim(run)
+        log.warning("运行 %s 未在 Notion 留下接单回执，已撤销本地 claim 并允许重试", run["id"])
+        return "rolled_back"
+
+    @staticmethod
+    def _cached_recovery_page(page_id, page_cache):
+        if page_cache is None:
+            return None
+        status = page_cache.get(page_id.replace("-", "").lower())
+        return getattr(status, "page", None)
+
+    def _reconcile_claim_before_recover(self, run, *, page_cache=None):
+        page = self._cached_recovery_page(run["page_id"], page_cache)
+        try:
+            if page is None:
+                page = self.notion.page(run["page_id"])
+        except NotionError as error:
+            log.warning("运行 %s 接单结果核对失败，继续保持 claimed：%s", run["id"], error)
+            return "unknown"
+        return self._reconcile_claim_page(run, page)
+
+    async def _reconcile_claim_before_recover_async(self, run, *, page_cache=None):
+        page = self._cached_recovery_page(run["page_id"], page_cache)
+        try:
+            if page is None:
+                page = await asyncio.to_thread(self.notion.page, run["page_id"])
+        except NotionError as error:
+            log.warning("运行 %s 接单结果核对失败，继续保持 claimed：%s", run["id"], error)
+            return "unknown"
+        return self._reconcile_claim_page(run, page)
+
     async def _recover_run_async(self, run, *, page_cache=None, background=False, seen_run_ids=None):
         run_id = run["id"]
         if seen_run_ids is not None:
@@ -970,6 +1007,9 @@ class Worker:
                     self.store.put(run)
                     return
                 if run["phase"] == "claimed":
+                    claim_state = await self._reconcile_claim_before_recover_async(run, page_cache=page_cache)
+                    if claim_state != "confirmed":
+                        return
                     step = run.get("prelaunch_failure") or "接单后的状态核对或本地启动准备"
                     await self.seal_async(run, "服务曾中断，未自动重跑", prelaunch_failure=step)
                 else:
@@ -987,6 +1027,7 @@ class Worker:
             log.error("运行 %s 恢复失败，只暂停该任务：%s: %s", run_id, type(error).__name__, error)
 
     async def recover_async(self, *, page_cache=None, background=False, page_ids=None, seen_run_ids=None):
+        page_cache = page_cache if page_cache is not None else {}
         target_ids = set(page_ids) if page_ids is not None else None
         for run in self.store.all(active=True):
             if target_ids is not None and run["page_id"] not in target_ids:
@@ -996,6 +1037,7 @@ class Worker:
             )
 
     def recover(self, *, page_cache=None):
+        page_cache = page_cache if page_cache is not None else {}
         for run in self.store.all(active=True):
             if (run["id"] in self.jobs
                     or run["id"] in getattr(self, "_in_flight_claims", ())
@@ -1018,6 +1060,9 @@ class Worker:
                         self.store.put(run)
                         continue
                     if run["phase"] == "claimed":
+                        claim_state = self._reconcile_claim_before_recover(run, page_cache=page_cache)
+                        if claim_state != "confirmed":
+                            continue
                         step = run.get("prelaunch_failure") or "接单后的状态核对或本地启动准备"
                         self.seal(run, "服务曾中断，未自动重跑", prelaunch_failure=step)
                     else:
@@ -1284,12 +1329,7 @@ class Worker:
                         stats = self.store.timing_stats(item["page_id"])
                         await asyncio.to_thread(self.notion.update_timings, item["page_id"], stats)
                     else:
-                        target = run if run is not None else (
-                            self.jobs[item["run_id"]][0] if item["run_id"] in self.jobs
-                            else self.store.get(item["run_id"])
-                        )
-                        if target:
-                            await asyncio.to_thread(self.sync_execution, target)
+                        await asyncio.to_thread(self.sync_execution, item["run_id"])
             except Exception as error:
                 delay = min(60 * 2 ** item["attempts"], 3600)
                 self.store.stats_failed(
@@ -1315,11 +1355,7 @@ class Worker:
                 if item["channel"] == "timings":
                     self.notion.update_timings(item["page_id"], self.store.timing_stats(item["page_id"]))
                 else:
-                    # Reuse the live dict so its record receipt is never overwritten by a stale copy.
-                    target = run if run is not None else (self.jobs[item["run_id"]][0] if item["run_id"] in self.jobs
-                                                          else self.store.get(item["run_id"]))
-                    if target:
-                        self.sync_execution(target)
+                    self.sync_execution(item["run_id"])
             except Exception as error:
                 delay = min(60 * 2 ** item["attempts"], 3600)
                 self.store.stats_failed(item, f"{type(error).__name__}: {error}",
@@ -1361,10 +1397,15 @@ class Worker:
     async def flush_reply_notices(self, due):
         return await self.delivery.flush_reply_notices(due)
 
-    def sync_execution(self, run):
+    def sync_execution(self, run_id):
+        run = self.store.get(run_id)
+        if not run:
+            return
         source = run.get("execution_data_source_id", self.config.execution_data_source_id)
         if source:
-            self.notion.sync_execution(source, run, lambda: self.store.put(run))
+            self.notion.sync_execution(
+                source, run, lambda: self.store.persist_execution_record(run_id, run["execution_record"]),
+            )
 
     def deliver_conversation(self, run):
         return self.delivery.deliver_conversation(run)
@@ -1826,7 +1867,7 @@ class Worker:
                     if flow:
                         run["harness"] = flow
                     self._in_flight_claims.add(run_id)
-                    self.store.put(run, clear_card_retry=True)
+                    self.store.put(run)
                 finally:
                     self._release_in_flight_images(in_flight_hashes)
 
@@ -1835,7 +1876,7 @@ class Worker:
                     (run_dir / "snapshot.json").write_text,
                     json.dumps(run, ensure_ascii=False, indent=2),
                 )
-                # Ambiguous claim response leaves a durable claimed record; recovery will reconcile, not launch.
+                # An uncertain claim response is reconciled before recovery seals the run.
                 t0 = monotonic()
                 try:
                     await asyncio.to_thread(
@@ -1848,13 +1889,23 @@ class Worker:
                     )
                 except NotionError:
                     metrics["claim_update_ms"] = elapsed_ms(t0)
-                    # For an automatic claim, a matching remote receipt proves the write landed.
-                    if not automatic or value(await asyncio.to_thread(self.notion.page, page["id"]), "最近运行 ID") != run_id:
-                        run["prelaunch_failure"] = "更新 Notion 接单状态"
+                    try:
+                        receipt_page = await asyncio.to_thread(self.notion.page, page["id"])
+                    except NotionError:
+                        run["prelaunch_failure"] = CLAIM_UPDATE_FAILURE
+                        self.store.put(run)
+                        raise
+                    if value(receipt_page, "最近运行 ID") != run_id:
+                        self.store.rollback_claim(run)
+                        raise
+                    self.store.clear_network_retry("card", page["id"])
+                    if not automatic:
+                        run["prelaunch_failure"] = CLAIM_UPDATE_FAILURE
                         self.store.put(run)
                         raise
                 else:
                     metrics["claim_update_ms"] = elapsed_ms(t0)
+                    self.store.clear_network_retry("card", page["id"])
 
                 t0 = monotonic()
                 failure = await self.launch_failure_async(run)

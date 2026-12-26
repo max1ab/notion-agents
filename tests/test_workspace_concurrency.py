@@ -556,8 +556,8 @@ class RealRepoWorkerConcurrencyTests(unittest.IsolatedAsyncioTestCase):
         finally:
             release.set()
             await asyncio.gather(*jobs)
-            if worker.claim_notice_task:
-                await worker.claim_notice_task
+            # Finish the first round's follow-up scan before introducing the next comment.
+            await worker.wait_for_background_tasks()
 
         # Verify preserved worktree binding & safety checks with real Git after toggling Worktree off:
         # switching the bound worktree's branch must fail verification cleanly without overwriting it.

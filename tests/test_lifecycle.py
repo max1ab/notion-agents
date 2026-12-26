@@ -473,6 +473,42 @@ while True:
             self.assertEqual(self.calls, 1)
             self.assertEqual(value(self.notion.card("page-2"), "状态"), "待我验收")
 
+    async def test_close_cancels_live_claim_even_when_receipt_has_changed(self):
+        started = asyncio.Event()
+
+        async def paused_startup(config, run, store):
+            started.set()
+            await asyncio.Future()
+
+        worker = self.worker(paused_startup)
+        await worker.scan(background=True)
+        await asyncio.wait_for(started.wait(), 2)
+        run, job = next(iter(worker.jobs.values()))
+        self.assertEqual(run["phase"], "claimed")
+        self.notion.update("page-1", status="放弃", run_id="different-run")
+        cancelled = worker.lifecycle.handle_closed_page(self.notion.p)
+        await asyncio.wait_for(job, 2)
+        await worker.wait_for_background_tasks()
+
+        self.assertTrue(cancelled)
+        saved = self.store.get(run["id"])
+        self.assertEqual(saved["phase"], "complete")
+        self.assertEqual(saved["closed_status"], "放弃")
+        self.assertTrue((Path(run["run_dir"]) / "snapshot.json").is_file())
+
+    def test_close_defers_rollback_while_claim_patch_is_in_flight(self):
+        worker = self.worker()
+        run = {"id": "pending", "page_id": "page-1", "phase": "claimed", "agent": "Codex"}
+        self.store.put(run)
+        worker._in_flight_claims.add(run["id"])
+        self.notion.update("page-1", status="完成")
+        worker.lifecycle.handle_closed_page(self.notion.p)
+        self.assertEqual(self.store.get(run["id"]), run)
+
+        worker._in_flight_claims.clear()
+        worker.lifecycle.handle_closed_page(self.notion.p)
+        self.assertIsNone(self.store.get(run["id"]))
+
     async def test_unknown_pid_spawn_and_worktree_crash_on_closed_card_stay_held(self):
         """If process exit cannot be proven (spawn window crash or worktree preparing), keep hold lock while clearing outbox."""
         self.store.put(
@@ -1182,8 +1218,7 @@ while True:
 
         self.assertEqual(self.store.get("p1-aux")["phase"], "complete")
         self.assertEqual(self.store.get("p1-aux")["closed_status"], "放弃")
-        self.assertEqual(self.store.get("p2-claimed")["phase"], "complete")
-        self.assertEqual(self.store.get("p2-claimed")["closed_status"], "完成")
+        self.assertIsNone(self.store.get("p2-claimed"))
         self.assertEqual(value(self.notion.p, "状态"), "放弃")
         self.assertEqual(value(self.notion.card("page-2"), "状态"), "完成")
         self.assertEqual([b for pid, b in self.notion.posts if pid in ("page-1", "page-2")], [])

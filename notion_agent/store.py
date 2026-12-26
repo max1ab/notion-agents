@@ -5,6 +5,7 @@ import hashlib
 import json
 import math
 import os
+import shutil
 import sqlite3
 from datetime import datetime, timezone
 from contextlib import contextmanager
@@ -54,6 +55,7 @@ class Store:
     def __init__(self, directory: Path):
         directory.mkdir(parents=True, exist_ok=True, mode=0o700)
         self._lock = RLock()
+        self._runs_dir = directory / "runs"
         self.db = sqlite3.connect(directory / "runs.sqlite3", check_same_thread=False)
         with self._lock:
             self.db.execute("PRAGMA busy_timeout=5000")
@@ -256,8 +258,12 @@ class Store:
             operations.extend(item.get("notice", {}) for item in self.steers(page_id))
             return {op["comment_id"] for op in operations if op.get("comment_id")}
 
-    def put(self, run, stats=(), *, claim_notice=False, reply_notice=False, clear_card_retry=False):
+    def put(self, run, stats=(), *, claim_notice=False, reply_notice=False):
         with self._lock, self.db:
+            # Only persist_execution_record advances the receipt; run snapshots may be stale.
+            previous = self.get(run["id"])
+            if previous and "execution_record" in previous:
+                run = {**run, "execution_record": previous["execution_record"]}
             for trigger in recorded_triggers(run):
                 self.db.execute("INSERT OR IGNORE INTO comment_triggers VALUES (?,?,?,?)",
                                 (run["page_id"], trigger["id"], run["agent"], run["id"]))
@@ -265,8 +271,6 @@ class Store:
                                 (run["page_id"], trigger["id"], run["agent"]))
             self.db.execute("INSERT INTO runs VALUES(?,?,?,?) ON CONFLICT(id) DO UPDATE SET phase=excluded.phase, data=excluded.data",
                             (run["id"], run["page_id"], run["phase"], json.dumps(run, ensure_ascii=False)))
-            if clear_card_retry:
-                self.db.execute("DELETE FROM network_retries WHERE scope='card' AND target_id=?", (run["page_id"],))
             if claim_notice:
                 self.db.execute("INSERT OR IGNORE INTO claim_notice_outbox VALUES (?, '')", (run["id"],))
             if reply_notice:
@@ -276,6 +280,32 @@ class Store:
                 self.db.execute("INSERT INTO stats_outbox (channel, key, page_id, run_id) VALUES (?,?,?,?) "
                                 "ON CONFLICT(channel, key) DO UPDATE SET page_id=excluded.page_id, run_id=excluded.run_id, next_at=''",
                                 (channel, key, run["page_id"], run["id"]))
+
+    def rollback_claim(self, run):
+        """Remove a local claim whose Notion receipt was verified absent."""
+        run_id = run["id"]
+        with self._lock, self.db:
+            if not self.db.execute("DELETE FROM runs WHERE id=? AND phase='claimed'", (run_id,)).rowcount:
+                return
+            self.db.execute("DELETE FROM comment_triggers WHERE run_id=?", (run_id,))
+            for trigger in recorded_triggers(run):
+                self.db.execute(
+                    "UPDATE comment_steers SET status='followup' "
+                    "WHERE page_id=? AND comment_id=? AND agent=? AND status='claimed'",
+                    (run["page_id"], trigger["id"], run["agent"]),
+                )
+        if path := run.get("run_dir"):
+            run_dir = Path(path).resolve()
+            if run_dir.parent == self._runs_dir.resolve() and run_dir.name == run_id:
+                shutil.rmtree(path, ignore_errors=True)
+
+    def persist_execution_record(self, run_id, execution_record):
+        """Persist execution-record metadata without replacing concurrent run state."""
+        with self._lock, self.db:
+            self.db.execute(
+                "UPDATE runs SET data=json_set(data, '$.execution_record', json(?)) WHERE id=?",
+                (json.dumps(execution_record, ensure_ascii=False), run_id),
+            )
 
     def claim_notice_run_ids(self):
         with self._lock:

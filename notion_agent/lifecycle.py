@@ -137,6 +137,7 @@ class Lifecycle:
         store,
         jobs,
         *,
+        in_flight_claims=(),
         clock=None,
         is_process_alive=None,
         signal_process=None,
@@ -145,6 +146,7 @@ class Lifecycle:
         self.notion = notion
         self.store = store
         self.jobs = jobs
+        self._in_flight_claims = in_flight_claims
         self._clock = clock or (lambda: datetime.now(timezone.utc))
         self._process_alive = is_process_alive or process_alive
         self._signal_process = signal_process or signal_process_group
@@ -250,11 +252,11 @@ class Lifecycle:
                 if changed:
                     self.store.put(run)
                 continue
-            if self.stop_or_close_run(run, status, now_dt=now_dt):
+            if self.stop_or_close_run(run, status, latest_run_id=value(page, "最近运行 ID"), now_dt=now_dt):
                 cancelled_live = True
         return cancelled_live
 
-    def stop_or_close_run(self, run, status: str, *, now_dt=None) -> bool:
+    def stop_or_close_run(self, run, status: str, *, latest_run_id, now_dt=None) -> bool:
         """Stop an active/pending run for a closed card. Return True if a live task was newly cancelled."""
         now_dt = now_dt or self._clock()
         run_id = run["id"]
@@ -306,6 +308,13 @@ class Lifecycle:
                 error="任务已关闭，但创建 Git worktree 时服务中断；检查 Git 进程和任务目录后手动 resolve",
             )
             self.store.put(run)
+            return False
+
+        if run["phase"] == "claimed" and latest_run_id != run_id:
+            # A concurrent claim PATCH may still land before the job is registered.
+            if run_id not in self._in_flight_claims:
+                self.store.rollback_claim(run)
+                log.info("任务 %s 关闭时未找到接单回执，已撤销本地运行 %s", run["page_id"], run_id)
             return False
 
         if run["phase"] == "hold" and not run.get("ended_at"):
