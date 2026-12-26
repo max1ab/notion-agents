@@ -1020,7 +1020,13 @@ class WorkerTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_uncertain_worktree_creation_after_restart_requires_reconciliation(self):
         self.enable_fake_worktrees()
-        with patch.object(self.notion, "update", side_effect=NotionError("接单响应丢失")):
+        original_update = self.notion.update
+
+        def lose_claim_response(page_id, **kwargs):
+            original_update(page_id, **kwargs)
+            raise NotionError("接单响应丢失")
+
+        with patch.object(self.notion, "update", side_effect=lose_claim_response):
             await self.worker().scan()
         run, = self.store.all()
         run["workspace_preparing"] = True

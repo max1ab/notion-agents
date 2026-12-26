@@ -909,7 +909,7 @@ class AsyncSchedulerTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.calls, ["page-claiming"])
         self.assertEqual(worker._in_flight_claims, set())
 
-        # Negative check: if claim update actually fails with NotionError, next scan recovers and seals it.
+        # A failed claim with no remote receipt is rolled back so the next scan can retry it.
         self.add_card("page-failed-claim", "proj-c", status="待办", title="接单失败卡")
 
         def fail_claim_update(pid, **kwargs):
@@ -917,18 +917,144 @@ class AsyncSchedulerTests(unittest.IsolatedAsyncioTestCase):
                 raise NotionError("claim update response lost")
             return orig_update(pid, **kwargs)
 
+        run_root = self.config.state_dir / "runs"
+        before_run_dirs = set(run_root.iterdir()) if run_root.exists() else set()
         self.notion.update = fail_claim_update
         await worker.scan(background=True)
-        abandoned = self.store.latest("page-failed-claim")
-        self.assertEqual(abandoned["phase"], "claimed")
-        self.assertNotIn(abandoned["id"], worker._in_flight_claims)
+        self.assertIsNone(self.store.latest("page-failed-claim"))
+        self.assertEqual(set(run_root.iterdir()), before_run_dirs)
+        retry = self.store.get_network_retry("card", "page-failed-claim")
+        self.assertEqual(retry["attempts"], 1)
+        await worker.scan(background=True)
+        self.assertEqual(self.store.get_network_retry("card", "page-failed-claim")["attempts"], 2)
 
         self.notion.update = orig_update
         await worker.scan(background=True)
+        await asyncio.gather(*(job for _, job in list(worker.jobs.values())))
         await worker.wait_for_background_tasks()
-        recovered = self.store.get(abandoned["id"])
-        self.assertEqual(recovered["phase"], "hold")
-        self.assertEqual(recovered["prelaunch_failure"], "更新 Notion 接单状态")
+        recovered = self.store.latest("page-failed-claim")
+        self.assertIsNotNone(recovered)
+        self.assertEqual(recovered["phase"], "complete")
+        self.assertEqual(self.calls[-1], "page-failed-claim")
+        self.assertIsNone(self.store.get_network_retry("card", "page-failed-claim"))
+
+    def test_rollback_only_removes_pending_claims_and_their_own_directories(self):
+        other_dir = self.root / "other"
+        other_dir.mkdir()
+        run = {"id": "other", "page_id": "page-1", "phase": "claimed", "run_dir": str(other_dir)}
+        self.store.put(run)
+        self.store.rollback_claim(run)
+        self.assertIsNone(self.store.get(run["id"]))
+        self.assertTrue(other_dir.is_dir())
+
+        self.store.put(dict(run, phase="running"))
+        self.store.rollback_claim(run)
+        self.assertEqual(self.store.get(run["id"])["phase"], "running")
+
+    async def test_comment_claim_without_remote_receipt_is_retried(self):
+        trigger = self.make_comment("@codex 网络恢复后重试", "claim-retry-comment")
+        self.notion.incoming_comments = [trigger]
+        original = self.notion.update
+
+        def fail_claim_update(pid, **kwargs):
+            if pid == "page-1" and kwargs.get("status") == "执行中":
+                raise NotionError("claim update response lost")
+            return original(pid, **kwargs)
+
+        self.notion.update = fail_claim_update
+        worker = Worker(self.config, self.notion, self.store, self.fast_runner)
+        await worker.scan(background=True)
+        self.assertEqual(self.store.history("page-1"), [])
+        self.assertFalse(self.store.triggered("page-1", trigger["id"], "Codex"))
+        self.assertTrue(self.store.get_network_retry("card", "page-1")["data"]["known_pending"])
+
+        self.notion.update = original
+        await worker.scan(background=True)
+        await asyncio.gather(*(job for _, job in list(worker.jobs.values())))
+        await worker.wait_for_background_tasks()
+        run = self.store.latest("page-1")
+        self.assertEqual(run["phase"], "complete")
+        self.assertEqual(self.calls, ["page-1"])
+        self.assertEqual(value(self.notion.p, "状态"), "待我验收")
+
+    async def test_claim_and_receipt_reads_both_fail_until_recovery(self):
+        self.add_card("page-deferred-claim", "proj-b", status="待办", title="延迟核对卡")
+        original_update = self.notion.update
+        original_page = self.notion.page
+        probe = {"fail": False}
+
+        def fail_claim_update(pid, **kwargs):
+            if pid == "page-deferred-claim" and kwargs.get("status") == "执行中":
+                probe["fail"] = True
+                raise NotionError("claim update response lost")
+            return original_update(pid, **kwargs)
+
+        def fail_receipt_read(pid):
+            if pid == "page-deferred-claim" and probe["fail"]:
+                probe["fail"] = False
+                raise NotionError("claim receipt read unavailable")
+            return original_page(pid)
+
+        self.notion.update = fail_claim_update
+        self.notion.page = fail_receipt_read
+        worker = Worker(self.config, self.notion, self.store, self.fast_runner)
+        await worker.scan(background=True)
+        pending = self.store.latest("page-deferred-claim")
+        self.assertIsNotNone(pending)
+        self.assertEqual(pending["phase"], "claimed")
+
+        self.notion.update = original_update
+        self.notion.page = original_page
+        self.calls.clear()
+        await worker.scan(background=True)
+        await asyncio.gather(*(job for _, job in list(worker.jobs.values())))
+        await worker.wait_for_background_tasks()
+        recovered = self.store.latest("page-deferred-claim")
+        self.assertEqual(recovered["phase"], "complete")
+        self.assertEqual(self.calls, ["page-deferred-claim"])
+        self.assertEqual(value(self.notion.card("page-deferred-claim"), "状态"), "待我验收")
+
+    async def test_stale_execution_stats_cannot_restore_hold_phase(self):
+        self.config.execution_data_source_id = "records"
+        run = {
+            "id": "stale-stats-run", "page_id": "page-1", "phase": "delivering",
+            "started_at": "2026-12-10T01:00:00+00:00",
+            "ended_at": "2026-12-10T01:01:00+00:00", "target_status": "需处理",
+            "agent": "Codex", "machine": "test-machine", "snapshot": {"title": "统计竞态"},
+        }
+        self.store.put(run, stats=[("execution", run["id"])])
+        entered = threading.Event()
+        release = threading.Event()
+
+        def paused_sync(source, target, persist):
+            # A run snapshot may be taken between the create attempt and its receipt.
+            target["execution_record"] = {"source_id": source, "attempted": True}
+            persist()
+            entered.set()
+            self.assertTrue(release.wait(2))
+            target["execution_record"]["page_id"] = "remote-record"
+            persist()
+
+        self.notion.sync_execution = paused_sync
+        worker = Worker(self.config, self.notion, self.store)
+        flush = asyncio.create_task(worker.flush_stats_async())
+        self.assertTrue(await asyncio.to_thread(entered.wait, 2))
+        held = self.store.get(run["id"])
+        held.update(phase="hold", error="等待人工对账")
+        self.store.put(held)
+        release.set()
+        await flush
+
+        saved = self.store.get(run["id"])
+        self.assertEqual(saved["phase"], "hold")
+        self.assertEqual(saved["execution_record"]["page_id"], "remote-record")
+        self.assertNotIn("page_id", held["execution_record"])
+
+        for stale in (run, held):
+            self.store.put(dict(stale, phase="complete"))
+            updated = self.store.get(run["id"])
+            self.assertEqual(updated["phase"], "complete")
+            self.assertEqual(updated["execution_record"], saved["execution_record"])
 
     async def test_delivery_retry_page_read_failure_increments_attempts_only_once_per_scan(self):
         self.notion.update("page-1", status="执行中", run_id="retry-count-run")
